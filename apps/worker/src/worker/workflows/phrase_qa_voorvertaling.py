@@ -1175,7 +1175,7 @@ class PhraseQaVoorvertalingWorkflow:
         lookback = int(payload.get("lookback_minutes") or 3)
         first_lookback = int(payload.get("first_lookback_minutes") or 0) or lookback
         interval = int(payload.get("interval_seconds") or 60)
-        max_iterations = int(payload.get("max_iterations") or 500)
+        max_iterations = int(payload.get("max_iterations") or 40)
         iterations = 0
         processed = 0
         while True:
