@@ -938,15 +938,32 @@ async def qa_check_job(
                 tool_name="tms_write_api",
                 arguments={
                     "method": "POST",
-                    "path": f"/api2/v1/projects/{project_uid}/bilingualFiles",
-                    "file_handle": file_handle,
-                    "body": {
+                    "path": "/api2/v3/bilingualFiles",
+                    "query_params": {
                         "saveToTransMemory": "Confirmed",
-                        "jobParts": [part_id],
+                        "setCompleted": "false",
                     },
+                    "file_handle": file_handle,
                 },
             ))
             ok = isinstance(ur, dict) and ur.get("error") is None
+            # v3 is async: wacht kort op de import zodat we een echte fout
+            # (errorCode) kunnen zien in plaats van stil succes.
+            if ok and isinstance(ur, dict) and ur.get("asyncRequest"):
+                try:
+                    ar = ur["asyncRequest"].get("id")
+                    if ar:
+                        wr = _unwrap(await phrase.call_tool(
+                            tool_name="tms_wait_async",
+                            arguments={"async_request_id": int(ar)},
+                        ))
+                        if isinstance(wr, dict):
+                            resp_env = wr.get("asyncResponse") or {}
+                            if resp_env.get("errorCode"):
+                                ok = False
+                                ur = dict(ur, error=resp_env.get("errorDesc") or resp_env.get("errorCode"))
+                except Exception:
+                    pass
             results.append({
                 "part": part_id,
                 "targetLang": target_lang,
@@ -1223,13 +1240,16 @@ class PhraseQaVoorvertalingWorkflow:
                 for p in parts:
                     done_parts.add(p.get("uid"))
                 changed = True
+                # Markeer direct als verwerkt en sla op VÓÓR de verwerking,
+                # zodat een parallelle run (webhook + poll-loop) niet
+                # dezelfde job dubbel verwerkt.
+                state["processedEvents"] = sorted(done_events)
+                state["processedParts"] = sorted(done_parts)
+                await qa_save_state(state)
                 try:
                     summaries.append(await self._process_one(pl))
                 except Exception as exc:
                     summaries.append(f"fout bij verwerken: {exc}")
-                state["processedEvents"] = sorted(done_events)
-                state["processedParts"] = sorted(done_parts)
-                await qa_save_state(state)
             if not changed:
                 return "poll: niets nieuws te verwerken"
             return "poll: " + " | ".join(summaries)
@@ -1271,19 +1291,22 @@ class PhraseQaVoorvertalingWorkflow:
                         done_events.add(ev)
                     for p in parts:
                         done_parts.add(p.get("uid"))
-                    processed += 1
-                    try:
-                        await self._process_one(pl)
-                    except Exception:
-                        pass
                     # houd de lijsten begrensd
                     if len(done_events) > 2000:
                         done_events = set(sorted(done_events)[-1000:])
                     if len(done_parts) > 4000:
                         done_parts = set(sorted(done_parts)[-2000:])
+                    # Markeer direct als verwerkt en sla op VÓÓR de
+                    # verwerking: voorkomt dubbele verwerking als een
+                    # webhook-run dezelfde job tegelijk oppikt.
                     state["processedEvents"] = sorted(done_events)
                     state["processedParts"] = sorted(done_parts)
                     await qa_save_state(state)
+                    processed += 1
+                    try:
+                        await self._process_one(pl)
+                    except Exception:
+                        pass
             iterations += 1
             if (
                 workflows.workflow.should_continue_as_new()
