@@ -797,12 +797,16 @@ async def qa_check_job(
         if _is_english(target_lang):
             llm_rules.append(f"Engels: {STYLE_GUIDE_ENGLISH}")
         try:
+            # Downloadroute: POST /jobs/bilingualFile (de per-job GET bestaat niet /
+            # geeft 404). De response bevat een resource-link (JWT-URL) die anoniem
+            # via httpx opgehaald kan worden; read_resource/open_url werken niet.
             resp = _unwrap(await phrase.call_tool(
-                tool_name="tms_read_api",
+                tool_name="tms_write_api",
                 arguments={
-                    "method": "GET",
-                    "path": f"/api2/v1/projects/{project_uid}/jobs/{part_id}/bilingualFile",
+                    "method": "POST",
+                    "path": f"/api2/v1/projects/{project_uid}/jobs/bilingualFile",
                     "query_params": {"format": "MXLF"},
+                    "body": {"jobs": [{"uid": part_id}]},
                 },
             ))
             xml = _extract_text(resp)
