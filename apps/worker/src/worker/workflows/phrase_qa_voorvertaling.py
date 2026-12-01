@@ -14,8 +14,9 @@ Phrase-webhook (v2, secretTokenType=AUTHORIZATION, secretToken
 POST /v1/workflows/phrase-qa-voorvertaling/execute. De workflow draait dan
 on_behalf_of de triggerende user (Else), dus met de user-connectors
 (Phrase, SharePoint, Teams). In de run: filter op COMPLETED op workflow
-level 1; alleen als het project een contentgroep EN een termbase heeft:
-terminologie + stijlregels toetsen, correcties terug naar Phrase
+level 1; in ALLE projecten (met of zonder contentgroep/termbase):
+terminologie, tone of voice (domein + doelgroep), consistentie, interpunctie
+en doeltaalconventies toetsen; correcties terug naar Phrase
 (saveToTransMemory=Confirmed, geen setCompleted, 0 AIU's), Excel naar
 SharePoint, melding met @owner in Teams.
 
@@ -610,8 +611,13 @@ async def qa_fetch_project_info(
         except Exception:
             continue
 
+    # De kwaliteitscheck wordt ALTIJD uitgevoerd (geen contentgroep of
+    # termbase is geen reden om te skippen): zonder contentgroep gelden de
+    # algemene regels (terminologie-consistentie, tone of voice passend bij
+    # domein en doelgroep, interpunctie in de doeltaal, en-GB zonder Oxford
+    # comma); een gekoppelde termbase voegt de concrete termen toe.
     return {
-        "check": bool(content_groups) and bool(term_bases),
+        "check": True,
         "project": {
             "uid": project_uid,
             "name": details.get("name") or project.get("name") or "?",
@@ -634,9 +640,7 @@ async def qa_fetch_project_info(
         "termBases": [t.get("id") or t.get("uid") for t in term_bases],
         "preferredTerms": extract_preferred_terms(raw_terms),
         "reason": (
-            ""
-            if (content_groups and term_bases)
-            else f"contentgroep={bool(content_groups)} termbase={bool(term_bases)}"
+            f"contentgroep={bool(content_groups)} termbase={bool(term_bases)}"
         ),
     }
 
@@ -784,8 +788,20 @@ async def qa_check_job(
     guide_sections = style_sections_for(domain, info.get("sub_domain") or "")
     for label, text in guide_sections:
         base_llm_rules.append(f"{label}: {text}")
-    if guide_sections:
-        base_llm_rules.append(f"algemeen: {STYLE_GUIDE_GENERAL}")
+    # Algemene kwaliteitsregels gelden ALTIJD, ook zonder domein-secties of
+    # contentgroep, zodat terminologie, toon en interpunctie altijd gecheckt
+    # worden.
+    base_llm_rules.append(f"algemeen: {STYLE_GUIDE_GENERAL}")
+    base_llm_rules.append(
+        "algemene kwaliteit: check of de gebruikte terminologie correct is "
+        "en consistent door de hele tekst, of de tone of voice past bij het "
+        "domein en de doelgroep, of de interpunctie correct is volgens de "
+        "conventies van de doeltaal (bijv. Brits Engels: enkele aanhalingstekens "
+        "voor citaten, geen spatie rond streepjes, komma's alleen waar "
+        "grammaticaal nodig) en of formuleringen natuurlijk en idiomatisch "
+        "zijn. Corrigeer alleen duidelijke fouten; twijfelgevallen laat je "
+        "ongewijzigd en vermeld je als bevinding."
+    )
 
     for part in completed:
         part_uid = part.get("uid")
@@ -1192,7 +1208,9 @@ async def qa_notify_owner(
         "poller (webhook-log via Phrase-API, ~60 sec), draait on behalf of de "
         "triggerende gebruiker, volledig via MCP-connectors (Phrase, "
         "SharePoint, Teams); contentgroep + termbase, alle talen, 0 AIU's; "
-        "domein-afhankelijke stijlgids + persoonlijke Teams-melding owner."
+        "domein-afhankelijke stijlgids + persoonlijke Teams-melding owner. "
+        "Check draait in alle projecten; zonder contentgroep/termbase gelden "
+        "algemene regels (terminologie-consistentie, tone of voice, interpunctie)."
     ),
     on_behalf_of=True,
 )
