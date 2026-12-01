@@ -1138,10 +1138,6 @@ async def qa_notify_owner(
             arguments={
                 "chat_id": chat_id,
                 "content": content,
-                "_confirmationReason": (
-                    f"Persoonlijke melding van de kwaliteitscheck na voorvertaling "
-                    f"voor project {p} naar de project owner."
-                ),
             },
         )
         return str(resp)
