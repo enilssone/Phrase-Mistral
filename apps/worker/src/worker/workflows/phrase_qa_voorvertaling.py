@@ -295,7 +295,7 @@ def is_relevant_event(payload: dict) -> bool:
         return False
     parts = payload.get("jobParts") or []
     return any(
-        p.get("status") == "COMPLETED" and int(p.get("workflowLevel") or 1) == 1
+        str(p.get("status") or "").startswith("COMPLETED") and int(p.get("workflowLevel") or 1) == 1
         for p in parts
     )
 
@@ -471,7 +471,7 @@ async def qa_poll_events(
         parts = [
             p for p in (body.get("jobParts") or [])
             if isinstance(p, dict)
-            and p.get("status") == "COMPLETED"
+            and str(p.get("status") or "").startswith("COMPLETED")
             and int(p.get("workflowLevel") or 1) == 1
         ]
         if not parts:
@@ -762,7 +762,7 @@ async def qa_check_job(
     completed = [
         p
         for p in (payload.get("jobParts") or [])
-        if p.get("status") == "COMPLETED" and int(p.get("workflowLevel") or 1) == 1
+        if str(p.get("status") or "").startswith("COMPLETED") and int(p.get("workflowLevel") or 1) == 1
     ]
     results: list[dict] = []
     terms = info.get("preferredTerms", [])
