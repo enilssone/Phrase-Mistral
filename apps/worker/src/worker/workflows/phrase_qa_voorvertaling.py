@@ -1271,6 +1271,27 @@ class PhraseQaVoorvertalingWorkflow:
             if not changed:
                 return "poll: niets nieuws te verwerken"
             return "poll: " + " | ".join(summaries)
+        # Directe webhook-levering: pas dezelfde dedup-state toe als de
+        # poll-pad. Zonder deze check verwerkt de poll-loop dezelfde
+        # COMPLETED-job kort na de webhook-run nog een keer, wat tot
+        # dubbele Teams-meldingen leidde (2727, 1-12: 2x per job).
+        if payload.get("jobParts"):
+            rel = [
+                p for p in payload["jobParts"]
+                if str(p.get("status") or "").startswith("COMPLETED")
+                and int(p.get("workflowLevel") or 1) == 1
+            ]
+            if rel:
+                state = await qa_load_state()
+                done_parts = set(state.get("processedParts") or [])
+                parts = [p for p in rel if p.get("uid") not in done_parts]
+                if not parts:
+                    return "genegeerd: job-parts al verwerkt (dedup)"
+                for p in parts:
+                    done_parts.add(p.get("uid"))
+                state["processedParts"] = sorted(done_parts)
+                await qa_save_state(state)
+                payload = dict(payload, jobParts=parts)
         return await self._process_one(payload)
 
     async def _poll_loop(self, payload: dict) -> str:
