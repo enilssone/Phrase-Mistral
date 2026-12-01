@@ -1121,20 +1121,38 @@ async def qa_notify_owner(
     p = report["project"]["name"]
     results = report.get("results", [])
     fixed = [r for r in results if r.get("uploaded")]
-    clean = [r for r in results if r.get("clean")]
-    reasons = sorted({reason for r in results for reason in r.get("reasons", [])})
     excel = report.get("excel") or {}
     locatie = excel.get("url") or (
         "SharePoint > Vertalen intern > Phrase > Mistral QA voorvertaling "
         f"({excel.get('filename', 'Excel-overzicht')})"
     )
+    # Samenvatting voor de owner: alleen kerncijfers + korte samenvatting,
+    # niet de volledige lijst met alle bevindingen (die staat in
+    # het Excel-rapport achter de link).
+    n_bevindingen = sum(
+        1 for r in results for row in (r.get("rows") or []) if row.get("reasons")
+    )
+    cats: dict[str, int] = {}
+    for r in results:
+        for row in (r.get("rows") or []):
+            for reason in row.get("reasons") or []:
+                cat = reason.split(":", 1)[0].strip() or reason
+                cats[cat] = cats.get(cat, 0) + 1
+    top = sorted(cats.items(), key=lambda kv: -kv[1])
+    if top:
+        cat_line = ", ".join(f"{c} ({n}x)" for c, n in top[:3])
+        if len(top) > 3:
+            cat_line += " e.a."
+        samenvatting = cat_line
+    else:
+        samenvatting = "geen"
     content = (
         f"Kwaliteitscheck na voorvertaling voor **{p}** is klaar."
         f"\n- Jobs gecontroleerd: {len(results)}"
         f"\n- Jobs met correcties (teruggeschreven naar Phrase): {len(fixed)}"
-        f"\n- Jobs zonder bevindingen: {len(clean)}"
-        f"\n- Soorten bevindingen: {', '.join(reasons) if reasons else 'geen'}"
-        f"\n- Excel-rapport: {locatie}"
+        f"\n- Totaal aantal bevindingen: {n_bevindingen}"
+        f"\n- Samenvatting bevindingen: {samenvatting}"
+        f"\n- Volledig rapport per segment: {locatie}"
     )
     try:
         chats = _unwrap(await teams.call_tool(
