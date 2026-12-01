@@ -583,6 +583,17 @@ async def qa_fetch_project_info(
     if isinstance(tb_resp, dict):
         term_bases = tb_resp.get("termBases") or tb_resp.get("content") or []
 
+    tm_resp = _unwrap(await phrase.call_tool(
+        tool_name="tms_read_api",
+        arguments={
+            "method": "GET",
+            "path": f"/api2/v1/projects/{project_uid}/transMemories",
+        },
+    ))
+    trans_memories = []
+    if isinstance(tm_resp, dict):
+        trans_memories = tm_resp.get("transMemories") or tm_resp.get("content") or []
+
     cg_resp = await phrase.call_tool(
         tool_name="tms_read_api",
         arguments={"method": "GET", "path": f"/api2/v1/projects/{project_uid}/contentGroup"},
@@ -638,6 +649,12 @@ async def qa_fetch_project_info(
         },
         "contentGroups": [g.get("id") for g in content_groups if isinstance(g, dict)],
         "termBases": [t.get("id") or t.get("uid") for t in term_bases],
+        "hasTm": bool(trans_memories),
+        "tmNames": [
+            (t.get("transMemory") or {}).get("name") or t.get("name") or ""
+            for t in trans_memories
+            if isinstance(t, dict)
+        ],
         "preferredTerms": extract_preferred_terms(raw_terms),
         "reason": (
             f"contentgroep={bool(content_groups)} termbase={bool(term_bases)}"
@@ -694,6 +711,7 @@ async def qa_style_llm_check(
     target_lang: str,
     project_name: str,
     llm_rules: list[str],
+    tm_refs: list[dict | None] | None = None,
 ) -> list[dict]:
     """Stijlregels toetsen op doelsegmenten via mistral-small-latest.
     Retourneert correcties als lijst dicts {index, original, corrected, reason}."""
@@ -706,15 +724,46 @@ async def qa_style_llm_check(
 
     if not segments or not llm_rules:
         return []
+    tm_lines = []
+    tm_instruction = ""
+    if tm_refs:
+        has_any = any(tm for tm in tm_refs)
+        if has_any:
+            tm_instruction = (
+                "\n\nPer segment kan een TM-referentie zijn meegegeven tussen "
+                "[TM ...]: dat is een eerder goedgekeurde vertaling van een "
+                "vergelijkbare bronsegment uit het vertaalgeheugen. Gebruik die "
+                "als referentie voor terminologie en formulering, maar neem de "
+                "TM-tekst ALLEEN over als die volledig in de context van het "
+                "huidige segment past en niet strijdig is met de termbase of "
+                "andere stijlregels. Sommige segmenten bevatten belangrijke "
+                "terminologie: als de TM-match niet past of afwijkt van de "
+                "gebruikte terminologie, houd dan de juiste terminologie aan en "
+                "stem alleen formulering af."
+            )
+            for i, t in enumerate(segments):
+                tm = (tm_refs or [])[i] if i < len(tm_refs or []) else None
+                if tm and tm.get("target"):
+                    tm_lines.append(
+                        f"{i}: {t}  [TM {int(round((tm.get('score') or 0) * 100))}%: {tm['target']}]"
+                    )
+                else:
+                    tm_lines.append(f"{i}: {t}")
+        else:
+            tm_lines = [f"{i}: {t}" for i, t in enumerate(segments)]
+    else:
+        tm_lines = [f"{i}: {t}" for i, t in enumerate(segments)]
     prompt = (
         f"Je bent taaleditor bij Taalcentrum-VU. Controleer onderstaande doelsegmenten "
         f"(doeltaal {target_lang or 'onbekend'}) uit project '{project_name}' (domein: {domain}) "
         f"uitsluitend op deze stijlregels:\n"
         + "\n".join(f"- {r}" for r in llm_rules)
+        + tm_instruction
         + "\n\nSegmenten:\n"
-        + "\n".join(f"{i}: {t}" for i, t in enumerate(segments))
+        + "\n".join(tm_lines)
         + '\n\nAntwoord alleen met JSON: {"corrections":[{"index":<getal>,"original":"...","corrected":"...","reason":"..."}]}. '
-        "Neem alleen segmenten op die daadwerkelijk tegen de stijlregels ingaan; pas verder niets aan "
+        "Neem alleen segmenten op die daadwerkelijk tegen de stijlregels ingaan of waar een "
+        "TM-referentie een betere, passende formulering geeft; pas verder niets aan "
         "en vertaal niets opnieuw."
     )
     try:
@@ -751,7 +800,71 @@ async def qa_style_llm_check(
         return []
 
 
-@workflows.activity(name="qa-check-job")
+def _norm_for_tm(text: str) -> str:
+    """Normalisatie voor TM-vergelijking: tags eruit, whitespace plat."""
+    t = _unescape(text or "")
+    t = re.sub(r"\{[a-z0-9]+>|<[a-z0-9]+\}", " ", t)
+    t = re.sub(r"<[^>]+>|\{[^}]*\}", " ", t)
+    t = re.sub(r"\s+", " ", t)
+    return t.strip().lower()
+
+
+async def _qa_tm_lookup(
+    phrase: ToolCallClient,
+    project_uid: str,
+    job_uid: str,
+    sources: list[str],
+    target_lang: str,
+) -> dict[int, dict]:
+    """Zoekt per bronsegment de beste TM-match via de job-TM's.
+
+    Retourneert {index: {"score": float, "target": str, "source_tm": str,
+    "tm": naam}}. Fouten per segment worden stil genegeerd (lookup is
+    advisory)."""
+    hits: dict[int, dict] = {}
+    if not sources or not target_lang:
+        return hits
+    for i, seg in enumerate(sources):
+        if not seg or not seg.strip():
+            continue
+        try:
+            r = _unwrap(await phrase.call_tool(
+                tool_name="tms_read_api",
+                arguments={
+                    "method": "POST",
+                    "path": (
+                        f"/api2/v1/projects/{project_uid}/jobs/{job_uid}"
+                        "/transMemories/searchSegment"
+                    ),
+                    "query_params": {},
+                    "body": {
+                        "segment": seg,
+                        "targetLangs": [target_lang],
+                        "scoreThreshold": 0.7,
+                        "maxSegments": 1,
+                    },
+                },
+            ))
+            results = r.get("searchResults") if isinstance(r, dict) else []
+            best = None
+            for res in results or []:
+                score = float(res.get("score") or 0)
+                if not best or score > best.get("score", 0):
+                    trans = (res.get("translations") or [{}])[0]
+                    best = {
+                        "score": score,
+                        "target": (trans.get("text") or "").strip(),
+                        "source_tm": ((res.get("source") or {}).get("text") or "").strip(),
+                        "tm": ((res.get("transMemory") or {}).get("name") or ""),
+                    }
+            if best and best["target"]:
+                hits[i] = best
+        except Exception:
+            continue
+    return hits
+
+
+@workflows.activity(name="qa-check-job", start_to_close_timeout=timedelta(minutes=20))
 async def qa_check_job(
     payload: dict,
     info: dict,
@@ -879,6 +992,40 @@ async def qa_check_job(
             )
             holder = {"xml": new_xml}
 
+            # Vertaalgeheugen-consistentie: zoek per bronsegment de beste
+            # TM-match (alleen als het project TM's gekoppeld heeft). De
+            # TM-match is een REFERENTIE: sommige segmenten bevatten
+            # belangrijke terminologie en een match hoeft niet in de
+            # context te passen. Bij >=95% en afwijkende vertaling wordt
+            # een bevinding toegevoegd (geen automatische correctie); de
+            # LLM-check krijgt de matches als context zodat terminologie
+            # en formulering daarop afgestemd worden.
+            tm_hits: dict[int, dict] = {}
+            if info.get("hasTm") and unit_rows:
+                try:
+                    tm_hits = await _qa_tm_lookup(
+                        phrase, project_uid, part_id,
+                        [r["source"] for r in unit_rows], target_lang,
+                    )
+                except Exception:
+                    tm_hits = {}
+            for i, row in enumerate(unit_rows):
+                hit = tm_hits.get(i)
+                if not hit:
+                    continue
+                row["tm"] = hit
+                if (hit.get("score") or 0) >= 0.95 and hit.get("target"):
+                    if _norm_for_tm(hit["target"]) != _norm_for_tm(row["corrected"]):
+                        reason = (
+                            "consistentie vertaalgeheugen: eerdere vertaling "
+                            f"'{hit['target'][:70]}' (score "
+                            f"{int(round((hit.get('score') or 0) * 100))}%, "
+                            f"TM {hit.get('tm') or 'onbekend'}) wijkt af; "
+                            "controleer of terminologie past in de context"
+                        )
+                        row["reasons"].append(reason)
+                        part_reasons.append(reason)
+
             # Stijlcheck via LLM (domeinregels + stijlgids), per batch van
             # max 80 segmenten. Correcties worden per segment vastgelegd.
             if llm_rules and unit_rows:
@@ -886,8 +1033,10 @@ async def qa_check_job(
                 corrections: dict[int, dict] = {}
                 for start in range(0, len(unescaped), 80):
                     batch = unescaped[start : start + 80]
+                    batch_tm = [tm_hits.get(start + k) for k in range(len(batch))]
                     corr = await qa_style_llm_check(
-                        batch, rules_label, target_lang, info["project"]["name"], llm_rules
+                        batch, rules_label, target_lang, info["project"]["name"], llm_rules,
+                        tm_refs=batch_tm,
                     )
                     for c in corr:
                         corrections[start + c["index"]] = c
