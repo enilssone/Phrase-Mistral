@@ -25,6 +25,11 @@ Stijlgids (Else, 27-11-2026): vaste regels per domein/contenttype, zie
 STYLE_GUIDE_* hieronder. Per projectdomein wordt de bijbehorende sectie van
 de gids via de LLM-stijlcheck (mistral-small-latest) op de doelsegmenten
 getoetst. Regels aanpassen? Dan hieronder editen, pushen en herdeployen.
+
+Rapport (1-12-2026, Else): het Excel-overzicht bevat per bevinding de kolommen
+Brontekst, Voorvertaling (na PLAI/MT), Gewijzigde voorvertaling na
+kwaliteitscontrole en Toelichting; het Teams-kanaalbericht bevat een directe
+link naar het Excel-rapport.
 """
 
 import base64
@@ -390,6 +395,14 @@ def apply_fixes(
     return out, reasons
 
 
+def _unescape(t: str) -> str:
+    return t.replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">")
+
+
+def _escape(t: str) -> str:
+    return t.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
 @workflows.activity(name="qa-filter-event")
 async def qa_filter_event(event: Any) -> dict:
     """Accepteert een TriggerEvent (webhook) of een gewone dict (schema/input)."""
@@ -650,6 +663,7 @@ def _extract_url(value: Any) -> str | None:
 
 
 def _extract_text(value: Any) -> str | None:
+    """Zoekt downloadbare inhoud in een tool-respons."""
     if isinstance(value, dict):
         if isinstance(value.get("text"), str):
             return value["text"]
@@ -739,7 +753,9 @@ async def qa_check_job(
     info: dict,
     phrase: ToolCallClient = Depends(phrase_connector),
 ) -> dict:
-    """Bilingual file downloaden (via connector), fixes, upload (via connector)."""
+    """Bilingual file downloaden (via connector), fixes, upload (via connector).
+    Per bevinding wordt vastgelegd: brontekst, oorspronkelijke voorvertaling,
+    gewijzigde voorvertaling na kwaliteitscontrole en toelichting."""
     import httpx
 
     project_uid = info["project"]["uid"]
@@ -802,28 +818,51 @@ async def qa_check_job(
                 continue
 
             part_reasons: list[str] = []
-            holder = {"xml": xml}
+            # Per trans-unit: brontekst vastleggen + fixes op het target,
+            # zodat het rapport brontekst, voorvertaling en gewijzigde
+            # voorvertaling per segment kan tonen.
+            unit_rows: list[dict] = []
 
-            def _fix_target(m):
-                original = m.group(1)
-                unescaped = original.replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">")
-                fixed, reasons = apply_fixes(unescaped, terms, target_lang, domain_regex)
-                if reasons:
-                    part_reasons.extend(reasons)
-                    re_escaped = fixed.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-                    return "<target>" + re_escaped + "</target>"
-                return m.group(0)
+            def _fix_unit(m):
+                unit = m.group(0)
+                src_m = re.search(
+                    r"<seg-source>(.*?)</seg-source>", unit, flags=re.S
+                )
+                src_txt = ""
+                if src_m:
+                    src_txt = _unescape(
+                        re.sub(r"<[^>]+>", " ", src_m.group(1))
+                    ).strip()
 
-            holder["xml"] = re.sub(r"<target>(.*?)</target>", _fix_target, xml, flags=re.S)
+                def _fix_target(m2):
+                    original = _unescape(m2.group(1))
+                    fixed, reasons = apply_fixes(
+                        original, terms, target_lang, domain_regex
+                    )
+                    unit_rows.append({
+                        "source": src_txt,
+                        "original": original,
+                        "corrected": fixed if reasons else original,
+                        "reasons": list(reasons),
+                    })
+                    if reasons:
+                        part_reasons.extend(reasons)
+                        return "<target>" + _escape(fixed) + "</target>"
+                    return m2.group(0)
+
+                return re.sub(
+                    r"<target>(.*?)</target>", _fix_target, unit, flags=re.S
+                )
+
+            new_xml = re.sub(
+                r"<trans-unit\b.*?</trans-unit>", _fix_unit, xml, flags=re.S
+            )
+            holder = {"xml": new_xml}
 
             # Stijlcheck via LLM (domeinregels + stijlgids), per batch van
-            # max 80 segmenten.
-            if llm_rules:
-                segs = re.findall(r"<target>(.*?)</target>", holder["xml"], flags=re.S)
-                unescaped = [
-                    s.replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">")
-                    for s in segs
-                ]
+            # max 80 segmenten. Correcties worden per segment vastgelegd.
+            if llm_rules and unit_rows:
+                unescaped = [r["corrected"] for r in unit_rows]
                 corrections: dict[int, dict] = {}
                 for start in range(0, len(unescaped), 80):
                     batch = unescaped[start : start + 80]
@@ -833,33 +872,35 @@ async def qa_check_job(
                     for c in corr:
                         corrections[start + c["index"]] = c
                 if corrections:
-                    counter = {"i": 0}
-
-                    def _fix_llm(m):
-                        i = counter["i"]
-                        counter["i"] += 1
-                        c = corrections.get(i)
-                        if c:
+                    for i, c in sorted(corrections.items()):
+                        if i < len(unit_rows):
+                            unit_rows[i]["corrected"] = c["corrected"]
+                            unit_rows[i]["reasons"].append(
+                                f"stijl {rules_label}: {c['reason']}"
+                            )
                             part_reasons.append(
                                 f"stijl {rules_label}: {c['reason']}"
                             )
-                            fixed = (
-                                c["corrected"]
-                                .replace("&", "&amp;")
-                                .replace("<", "&lt;")
-                                .replace(">", "&gt;")
-                            )
-                            return "<target>" + fixed + "</target>"
+
+                    counter = {"i": 0}
+
+                    def _rebuild_target(m):
+                        i = counter["i"]
+                        counter["i"] += 1
+                        row = unit_rows[i] if i < len(unit_rows) else None
+                        if row and row["reasons"]:
+                            return "<target>" + _escape(row["corrected"]) + "</target>"
                         return m.group(0)
 
                     holder["xml"] = re.sub(
-                        r"<target>(.*?)</target>", _fix_llm, holder["xml"], flags=re.S
+                        r"<target>(.*?)</target>", _rebuild_target, holder["xml"], flags=re.S
                     )
 
+            changed_rows = [r for r in unit_rows if r["reasons"]]
             if not part_reasons:
                 results.append({
                     "part": part_id, "targetLang": target_lang,
-                    "reasons": [], "uploaded": False, "clean": True,
+                    "rows": [], "reasons": [], "uploaded": False, "clean": True,
                 })
                 continue
 
@@ -905,6 +946,7 @@ async def qa_check_job(
             results.append({
                 "part": part_id,
                 "targetLang": target_lang,
+                "rows": changed_rows,
                 "reasons": part_reasons,
                 "uploaded": ok,
                 "response": str(ur)[:300],
@@ -922,16 +964,31 @@ async def qa_build_xlsx(report: dict) -> str:
     wb = Workbook()
     ws = wb.active
     ws.title = "Wijzigingen"
-    ws.append(["Datum", "Project", "Job part", "Doeltaal", "Reden(en)", "Teruggeschreven"])
+    project = report.get("project", {}).get("name", "")
+    ws.append([
+        "Project", "Job part", "Doeltaal", "Segment",
+        "Brontekst", "Voorvertaling (na PLAI/MT)",
+        "Gewijzigde voorvertaling na kwaliteitscontrole",
+        "Toelichting", "Teruggeschreven",
+    ])
     for row in report["results"]:
-        ws.append([
-            report.get("project", {}).get("name", ""),
-            row.get("part"),
-            row.get("targetLang", ""),
-            "; ".join(row.get("reasons", [])) or row.get("error", ""),
-            "ja" if row.get("uploaded") else "nee",
-        ])
-    safe_name = re.sub(r"[^A-Za-z0-9_-]+", "_", str(report.get("project", {}).get("name", "project")))[:60]
+        part_rows = row.get("rows") or []
+        uploaded = "ja" if row.get("uploaded") else "nee"
+        if not part_rows:
+            note = "; ".join(row.get("reasons", [])) or row.get("error", "")
+            ws.append([
+                project, row.get("part"), row.get("targetLang", ""), "-",
+                "", "", "", note, uploaded,
+            ])
+            continue
+        for i, r in enumerate(part_rows, start=1):
+            ws.append([
+                project, row.get("part"), row.get("targetLang", ""), i,
+                r.get("source", ""), r.get("original", ""),
+                r.get("corrected", ""),
+                "; ".join(r.get("reasons", [])), uploaded,
+            ])
+    safe_name = re.sub(r"[^A-Za-z0-9_-]+", "_", str(project or "project"))[:60]
     filename = f"QA_voorvertaling_{safe_name}.xlsx"
     wb.save(filename)
     return filename
@@ -953,7 +1010,12 @@ async def qa_upload_sharepoint(
             "base64_content": b64,
         },
     )
-    return _extract_url(resp) or ""
+    url = _extract_url(resp) or ""
+    if not url:
+        m = re.search(r"https://\S+", str(resp))
+        if m:
+            url = m.group(0).rstrip(").,")
+    return url
 
 
 @workflows.activity(name="qa-notify-teams")
@@ -969,13 +1031,19 @@ async def qa_notify_teams(
     fixed = [r for r in results if r.get("uploaded")]
     clean = [r for r in results if r.get("clean")]
     reasons = sorted({reason for r in results for reason in r.get("reasons", [])})
+    excel = report.get("excel") or {}
+    excel_line = (
+        f"\n- Excel-rapport (directe link): {excel.get('url')}"
+        if excel.get("url")
+        else "\n- Excel-overzicht: SharePoint > Vertalen intern > Phrase > Mistral QA voorvertaling."
+    )
     content = (
         f"Kwaliteitscheck direct na voorvertaling uitgevoerd voor **{p}**."
         f"\n- Jobs gecontroleerd: {len(results)}"
         f"\n- Jobs met correcties (teruggeschreven naar Phrase): {len(fixed)}"
         f"\n- Jobs zonder bevindingen: {len(clean)}"
         f"\n- Soorten bevindingen: {', '.join(reasons) if reasons else 'geen'}"
-        f"\n- Excel-overzicht: SharePoint > Vertalen intern > Phrase > Mistral QA voorvertaling."
+        + excel_line
     )
     mentions = None
     if owner_name:
@@ -1045,7 +1113,7 @@ async def qa_notify_owner(
         f"\n- Jobs met correcties (teruggeschreven naar Phrase): {len(fixed)}"
         f"\n- Jobs zonder bevindingen: {len(clean)}"
         f"\n- Soorten bevindingen: {', '.join(reasons) if reasons else 'geen'}"
-        f"\n- Excel-overzicht: {locatie}"
+        f"\n- Excel-rapport: {locatie}"
     )
     try:
         chats = _unwrap(await teams.call_tool(
@@ -1171,7 +1239,7 @@ class PhraseQaVoorvertalingWorkflow:
         """Langlopende near-realtime poller: elke interval de nieuwste
         JOB_STATUS_CHANGED-leveringen ophalen en direct verwerken.
         Draait onder de triggerende gebruiker (OBO). Continue-as-new houdt
-        de execution oneindig draaiende zonder history-limiet."""
+        de execution oneindig draaiend zonder history-limiet."""
         lookback = int(payload.get("lookback_minutes") or 3)
         first_lookback = int(payload.get("first_lookback_minutes") or 0) or lookback
         interval = int(payload.get("interval_seconds") or 60)
