@@ -1321,7 +1321,7 @@ async def qa_notify_teams(
                     break
             if member is None:
                 for m in candidates:
-                    if isinstance(m, dict) and owner_name.lower() in ((m.get("display_name") or "")).lower()):
+                    if isinstance(m, dict) and owner_name.lower() in ((m.get("display_name") or "").lower()):
                         member = m
                         break
             if member and member.get("user_id"):
