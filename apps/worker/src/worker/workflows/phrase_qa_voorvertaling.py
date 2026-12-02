@@ -4,8 +4,8 @@ Volledig via MCP-connectors (geen losse API-token):
 - phrase_mistral_768b: Phrase TMS lezen en schrijven (tms_read_api,
   tms_write_api, request_upload_url).
 - sharepoint_mcp: Excel-overzicht opslaan in de map "Mistral QA voorvertaling".
-- teams: melding in het kanaal "Phrase updates" + persoonlijke chat naar de
-  project owner.
+- teams: melding in het kanaal "Phrase updates" met @owner-tag naar de
+  project owner (geen persoonlijke chat meer, Else 2-12-2026).
 
 Phrase-webhooks kunnen niet rechtstreeks bij Mistral-webhooks komen (Mistral
 vereist een HMAC-handtekening, Phrase stuurt die niet). Daarom stuurt de
@@ -1294,83 +1294,6 @@ async def qa_notify_teams(
     return str(resp)
 
 
-@workflows.activity(name="qa-notify-owner")
-async def qa_notify_owner(
-    report: dict,
-    teams: ToolCallClient = Depends(teams_connector),
-) -> str:
-    """Korte persoonlijke Teams-chat (1-op-1) naar de project owner."""
-    owner = report.get("owner") or {}
-    owner_email = (owner.get("email") or "").strip().lower()
-    owner_name = (owner.get("display_name") or "").strip()
-    if not owner_email:
-        return "geen owner-email; DM overgeslagen"
-    p = report["project"]["name"]
-    results = report.get("results", [])
-    fixed = [r for r in results if r.get("uploaded")]
-    excel = report.get("excel") or {}
-    locatie = excel.get("url") or (
-        "SharePoint > Vertalen intern > Phrase > Mistral QA voorvertaling "
-        f"({excel.get('filename', 'Excel-overzicht')})"
-    )
-    # Samenvatting voor de owner: alleen kerncijfers + korte samenvatting,
-    # niet de volledige lijst met alle bevindingen (die staat in
-    # het Excel-rapport achter de link).
-    n_bevindingen = sum(
-        1 for r in results for row in (r.get("rows") or []) if row.get("reasons")
-    )
-    cats: dict[str, int] = {}
-    for r in results:
-        for row in (r.get("rows") or []):
-            for reason in row.get("reasons") or []:
-                cat = reason.split(":", 1)[0].strip() or reason
-                cats[cat] = cats.get(cat, 0) + 1
-    top = sorted(cats.items(), key=lambda kv: -kv[1])
-    if top:
-        cat_line = ", ".join(f"{c} ({n}x)" for c, n in top[:3])
-        if len(top) > 3:
-            cat_line += " e.a."
-        samenvatting = cat_line
-    else:
-        samenvatting = "geen"
-    content = (
-        f"Kwaliteitscheck na voorvertaling voor **{p}** is klaar."
-        f"\n- Jobs gecontroleerd: {len(results)}"
-        f"\n- Jobs met correcties (teruggeschreven naar Phrase): {len(fixed)}"
-        f"\n- Totaal aantal bevindingen: {n_bevindingen}"
-        f"\n- Samenvatting bevindingen: {samenvatting}"
-        f"\n- Volledig rapport per segment: {locatie}"
-    )
-    try:
-        chats = _unwrap(await teams.call_tool(
-            tool_name="list_chats",
-            arguments={"limit": 50},
-        ))
-        chat_list = chats.get("chats") if isinstance(chats, dict) else []
-        chat_id = None
-        for ch in chat_list or []:
-            members = ch.get("members") or []
-            emails = {(m.get("email") or "").lower() for m in members}
-            if ch.get("chat_type") == "oneOnOne" and owner_email in emails:
-                chat_id = ch.get("id")
-                break
-        if not chat_id:
-            return (
-                "geen bestaande 1-op-1 chat met owner "
-                f"({owner_name or owner_email}); DM overgeslagen"
-            )
-        resp = await teams.call_tool(
-            tool_name="post_chat_message",
-            arguments={
-                "chat_id": chat_id,
-                "content": content,
-            },
-        )
-        return str(resp)
-    except Exception as exc:
-        return f"owner-DM mislukt: {exc}"
-
-
 @workflows.workflow.define(
     name="phrase-qa-voorvertaling",
     workflow_display_name="Kwaliteitscheck na voorvertaling",
@@ -1379,7 +1302,7 @@ async def qa_notify_owner(
         "poller (webhook-log via Phrase-API, ~60 sec), draait on behalf of de "
         "triggerende gebruiker, volledig via MCP-connectors (Phrase, "
         "SharePoint, Teams); contentgroep + termbase, alle talen, 0 AIU's; "
-        "domein-afhankelijke stijlgids + persoonlijke Teams-melding owner. "
+        "domein-afhankelijke stijlgids + @owner-tag in de kanaalmelding. "
         "Check draait alleen in projecten die voorvertaald worden met Phrase "
         "Language AI of een MT-profiel van een klant (bijv. Thieme); binnen "
         "die projecten gelden zonder contentgroep/termbase de algemene regels "
@@ -1559,6 +1482,7 @@ class PhraseQaVoorvertalingWorkflow:
         filename = await qa_build_xlsx(report)
         excel_url = await qa_upload_sharepoint(filename)
         report["excel"] = {"filename": filename, "url": excel_url}
+        # Geen persoonlijke owner-DM meer (Else, 2-12-2026): alleen de
+        # kanaalmelding in "Phrase updates" met @owner-tag.
         channel = await qa_notify_teams(report)
-        owner_dm = await qa_notify_owner(report)
-        return f"{channel} | owner-DM: {owner_dm}"
+        return str(channel)
