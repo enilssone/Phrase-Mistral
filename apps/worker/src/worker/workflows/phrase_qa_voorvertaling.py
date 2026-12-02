@@ -1531,14 +1531,32 @@ class PhraseQaVoorvertalingWorkflow:
             return f"genegeerd: {info.get('reason')}"
         report = await qa_check_job(payload, info)
         report["owner"] = info.get("owner") or {}
-        # Meldingsgate (Else, 2-12-2026): Excel + kanaalbericht pas als alle
-        # voorvertaalde jobs van het project zijn afgerond. De correcties zijn
-        # dan al per job teruggeschreven naar Phrase.
+        project_uid = info["project"]["uid"]
+        # Projectbuffer (Else, 2-12-2026): de resultaten per afgeronde job
+        # worden bewaard in de poller-state (SharePoint), zodat het slotbericht
+        # als alle voorvertaalde jobs klaar zijn het HELE project omvat:
+        # één Excel met alle jobs en één kanaalbericht met @owner-tag.
+        state = await qa_load_state()
+        prj_reports = state.setdefault("projectReports", {}) or {}
+        buf = prj_reports.get(project_uid) or {"results": []}
+        buf["results"] = list(buf.get("results") or []) + list(report.get("results") or [])
+        n_rows = sum(len(r.get("rows") or []) for r in buf["results"])
+        if n_rows > 5000:
+            buf["results"] = buf["results"][-100:]
         if not info.get("allPtDone", True):
+            prj_reports[project_uid] = buf
+            state["projectReports"] = prj_reports
+            await qa_save_state(state)
             return (
                 "correcties teruggeschreven; geen melding: nog niet alle "
                 "voorvertaalde jobs in het project zijn afgerond"
             )
+        # Slotbericht: alle gebufferde job-resultaten van dit project
+        # samenvoegen tot één projectrapport.
+        report = dict(report, results=buf["results"])
+        prj_reports.pop(project_uid, None)
+        state["projectReports"] = prj_reports
+        await qa_save_state(state)
         filename = await qa_build_xlsx(report)
         excel_url = await qa_upload_sharepoint(filename)
         report["excel"] = {"filename": filename, "url": excel_url}
