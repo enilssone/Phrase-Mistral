@@ -1238,7 +1238,22 @@ async def qa_notify_teams(
     results = report.get("results", [])
     fixed = [r for r in results if r.get("uploaded")]
     clean = [r for r in results if r.get("clean")]
-    reasons = sorted({reason for r in results for reason in r.get("reasons", [])})
+    # Samenvatting per categorie (top 3 + "e.a."); het volledige rapport per
+    # segment staat achter de Excel-link (Else, 2-12-2026: geen volledige
+    # bevindingenlijst meer in het kanaalbericht, alleen link + samenvatting).
+    cats: dict[str, int] = {}
+    for r in results:
+        for reason in r.get("reasons", []):
+            cat = reason.split(":", 1)[0].strip() or reason
+            cats[cat] = cats.get(cat, 0) + 1
+    top = sorted(cats.items(), key=lambda kv: -kv[1])
+    if top:
+        cat_line = ", ".join(f"{c2} ({n}x)" for c2, n in top[:3])
+        if len(top) > 3:
+            cat_line += " e.a."
+        reasons = cat_line
+    else:
+        reasons = "geen"
     excel = report.get("excel") or {}
     excel_line = (
         f"\n- Excel-rapport (directe link): {excel.get('url')}"
@@ -1250,7 +1265,7 @@ async def qa_notify_teams(
         f"\n- Jobs gecontroleerd: {len(results)}"
         f"\n- Jobs met correcties (teruggeschreven naar Phrase): {len(fixed)}"
         f"\n- Jobs zonder bevindingen: {len(clean)}"
-        f"\n- Soorten bevindingen: {', '.join(reasons) if reasons else 'geen'}"
+        f"\n- Samenvatting correcties: {reasons}"
         + excel_line
     )
     mentions = None
