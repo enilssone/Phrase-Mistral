@@ -642,6 +642,38 @@ async def qa_fetch_project_info(
         except Exception:
             continue
 
+    # Meldingsgate (Else, 2-12-2026): het kanaalbericht + Excel gaan pas
+    # uit als ALLE voorvertaalde (workflow level 1) jobs van het project
+    # zijn afgerond; de correcties per job worden wél direct teruggeschreven.
+    all_pt_done = True
+    try:
+        page = 0
+        while page < 10:
+            jr = _unwrap(await phrase.call_tool(
+                tool_name="tms_read_api",
+                arguments={
+                    "method": "GET",
+                    "path": f"/api2/v1/projects/{project_uid}/jobs",
+                    "query_params": {"pageNumber": page, "pageSize": 50},
+                },
+            ))
+            job_list = []
+            total = 0
+            if isinstance(jr, dict):
+                job_list = jr.get("content") or []
+                total = int(jr.get("totalElements") or len(job_list) or 0)
+            for j in job_list:
+                if not isinstance(j, dict):
+                    continue
+                if int(j.get("workflowLevel") or 1) == 1 and not str(j.get("status") or "").startswith("COMPLETED"):
+                    all_pt_done = False
+                    break
+            if not all_pt_done or (page + 1) * 50 >= max(total, 1):
+                break
+            page += 1
+    except Exception:
+        all_pt_done = True  # bij API-twijfel de melding niet blokkeren
+
     # De kwaliteitscheck wordt ALTIJD uitgevoerd (geen contentgroep of
     # termbase is geen reden om te skippen): zonder contentgroep gelden de
     # algemene regels (terminologie-consistentie, tone of voice passend bij
@@ -677,6 +709,7 @@ async def qa_fetch_project_info(
         ],
         "preferredTerms": extract_preferred_terms(raw_terms),
         "mtProfiles": mt_profiles,
+        "allPtDone": all_pt_done,
         "reason": (
             f"contentgroep={bool(content_groups)} termbase={bool(term_bases)} "
             f"mt={','.join(mt_profiles)}"
@@ -1268,40 +1301,18 @@ async def qa_notify_teams(
         f"\n- Samenvatting correcties: {reasons}"
         + excel_line
     )
-    mentions = None
+    # Alleen een platte-tekst @owner-naam in het kanaalbericht, GEEN echte
+    # Teams-mention meer (Else, 2-12-2026): een echte mention geeft de owner
+    # bij elk bericht een persoonlijke Teams-melding, en dat moet stoppen.
+    # De naam blijft als label vooraan in het kanaalbericht staan.
     if owner_name:
         content = f"@{owner_name} " + content
-        try:
-            members = _unwrap(await teams.call_tool(
-                tool_name="list_team_members",
-                arguments={"team_id": TEAMS_TEAM_ID, "query": owner_email or owner_name},
-            ))
-            candidates = members if isinstance(members, list) else ((members or {}).get("members") or (members or {}).get("content") or [])
-            member = None
-            for m in candidates:
-                if isinstance(m, dict) and owner_email and (m.get("email") or "").lower() == owner_email.lower():
-                    member = m
-                    break
-            if member is None:
-                for m in candidates:
-                    if isinstance(m, dict) and owner_name.lower() in ((m.get("display_name") or "")).lower():
-                        member = m
-                        break
-            if member and member.get("user_id"):
-                mentions = [{
-                    "user_id": member["user_id"],
-                    "display_name": member.get("display_name") or owner_name,
-                }]
-        except Exception:
-            mentions = None
     args = {
         "team_id": TEAMS_TEAM_ID,
         "channel_id": TEAMS_CHANNEL_ID,
         "subject": f"Kwaliteitscheck na voorvertaling: {p}",
         "content": content,
     }
-    if mentions:
-        args["mentions"] = mentions
     resp = await teams.call_tool(
         tool_name="post_channel_message",
         arguments=args,
@@ -1494,6 +1505,14 @@ class PhraseQaVoorvertalingWorkflow:
             return f"genegeerd: {info.get('reason')}"
         report = await qa_check_job(payload, info)
         report["owner"] = info.get("owner") or {}
+        # Meldingsgate (Else, 2-12-2026): Excel + kanaalbericht pas als alle
+        # voorvertaalde jobs van het project zijn afgerond. De correcties zijn
+        # dan al per job teruggeschreven naar Phrase.
+        if not info.get("allPtDone", True):
+            return (
+                "correcties teruggeschreven; geen melding: nog niet alle "
+                "voorvertaalde jobs in het project zijn afgerond"
+            )
         filename = await qa_build_xlsx(report)
         excel_url = await qa_upload_sharepoint(filename)
         report["excel"] = {"filename": filename, "url": excel_url}
