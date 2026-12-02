@@ -14,7 +14,9 @@ Phrase-webhook (v2, secretTokenType=AUTHORIZATION, secretToken
 POST /v1/workflows/phrase-qa-voorvertaling/execute. De workflow draait dan
 on_behalf_of de triggerende user (Else), dus met de user-connectors
 (Phrase, SharePoint, Teams). In de run: filter op COMPLETED op workflow
-level 1; in ALLE projecten (met of zonder contentgroep/termbase):
+level 1; alleen in projecten die voorvertaald worden met Phrase Language
+AI of een MT-profiel van een klant (bijv. Thieme), met of zonder
+contentgroep/termbase:
 terminologie, tone of voice (domein + doelgroep), consistentie, interpunctie
 en doeltaalconventies toetsen; correcties terug naar Phrase
 (saveToTransMemory=Confirmed, geen setCompleted, 0 AIU's), Excel naar
@@ -575,6 +577,24 @@ async def qa_fetch_project_info(
     if not isinstance(details, dict):
         details = {}
 
+    # Gate (Else, 2-12-2026): de kwaliteitscheck draait alleen in projecten
+    # die voorvertaald worden met Phrase Language AI of een MT-profiel van
+    # een klant (bijv. Thieme). Projecten zonder gekoppelde
+    # machineTranslateSettings (geen PLAI/MT-voorvertaling) worden overgeslagen.
+    mt_profiles: list[str] = []
+    for entry in (details.get("mtSettingsPerLanguageList") or []):
+        mts = entry.get("machineTranslateSettings") if isinstance(entry, dict) else None
+        if isinstance(mts, dict) and mts.get("name"):
+            mt_profiles.append(str(mts["name"]))
+    if not mt_profiles:
+        return {
+            "check": False,
+            "reason": (
+                "geen voorvertaling met PLAI/MT-profiel "
+                "(geen machineTranslateSettings gekoppeld)"
+            ),
+        }
+
     tb_resp = _unwrap(await phrase.call_tool(
         tool_name="tms_read_api",
         arguments={"method": "GET", "path": f"/api2/v1/projects/{project_uid}/termBases"},
@@ -656,8 +676,10 @@ async def qa_fetch_project_info(
             if isinstance(t, dict)
         ],
         "preferredTerms": extract_preferred_terms(raw_terms),
+        "mtProfiles": mt_profiles,
         "reason": (
-            f"contentgroep={bool(content_groups)} termbase={bool(term_bases)}"
+            f"contentgroep={bool(content_groups)} termbase={bool(term_bases)} "
+            f"mt={','.join(mt_profiles)}"
         ),
     }
 
@@ -1358,8 +1380,10 @@ async def qa_notify_owner(
         "triggerende gebruiker, volledig via MCP-connectors (Phrase, "
         "SharePoint, Teams); contentgroep + termbase, alle talen, 0 AIU's; "
         "domein-afhankelijke stijlgids + persoonlijke Teams-melding owner. "
-        "Check draait in alle projecten; zonder contentgroep/termbase gelden "
-        "algemene regels (terminologie-consistentie, tone of voice, interpunctie)."
+        "Check draait alleen in projecten die voorvertaald worden met Phrase "
+        "Language AI of een MT-profiel van een klant (bijv. Thieme); binnen "
+        "die projecten gelden zonder contentgroep/termbase de algemene regels "
+        "(terminologie-consistentie, tone of voice, interpunctie)."
     ),
     on_behalf_of=True,
 )
