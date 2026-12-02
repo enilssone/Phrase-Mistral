@@ -1301,18 +1301,44 @@ async def qa_notify_teams(
         f"\n- Samenvatting correcties: {reasons}"
         + excel_line
     )
-    # Alleen een platte-tekst @owner-naam in het kanaalbericht, GEEN echte
-    # Teams-mention meer (Else, 2-12-2026): een echte mention geeft de owner
-    # bij elk bericht een persoonlijke Teams-melding, en dat moet stoppen.
-    # De naam blijft als label vooraan in het kanaalbericht staan.
+    # @owner-tag als echte Teams-mention in het kanaalbericht (Else,
+    # 2-12-2026): de tag blijft bestaan. Door de meldings-gate (allPtDone)
+    # krijgt de owner nu maar één melding per project, pas als alle
+    # voorvertaalde jobs zijn afgerond, in plaats van één per job.
+    mentions = None
     if owner_name:
         content = f"@{owner_name} " + content
+        try:
+            members = _unwrap(await teams.call_tool(
+                tool_name="list_team_members",
+                arguments={"team_id": TEAMS_TEAM_ID, "query": owner_email or owner_name},
+            ))
+            candidates = members if isinstance(members, list) else ((members or {}).get("members") or (members or {}).get("content") or [])
+            member = None
+            for m in candidates:
+                if isinstance(m, dict) and owner_email and (m.get("email") or "").lower() == owner_email.lower():
+                    member = m
+                    break
+            if member is None:
+                for m in candidates:
+                    if isinstance(m, dict) and owner_name.lower() in ((m.get("display_name") or "")).lower()):
+                        member = m
+                        break
+            if member and member.get("user_id"):
+                mentions = [{
+                    "user_id": member["user_id"],
+                    "display_name": member.get("display_name") or owner_name,
+                }]
+        except Exception:
+            mentions = None
     args = {
         "team_id": TEAMS_TEAM_ID,
         "channel_id": TEAMS_CHANNEL_ID,
         "subject": f"Kwaliteitscheck na voorvertaling: {p}",
         "content": content,
     }
+    if mentions:
+        args["mentions"] = mentions
     resp = await teams.call_tool(
         tool_name="post_channel_message",
         arguments=args,
