@@ -240,6 +240,7 @@ class PollerState(pydantic.BaseModel):
     """Carry-forward state voor continue-as-new van de poll-loop."""
 
     event: Any = None
+    processed: Any = None
 
 
 @workflows.activity(name="qa-sleep", start_to_close_timeout=timedelta(minutes=10))
@@ -1372,6 +1373,7 @@ class PhraseQaVoorvertalingWorkflow:
         event: Any = None,
         timestamp: Any = None,
         eventUid: Any = None,
+        processed: Any = None,
     ) -> str:
         # Phrase-webhook v2 stuurt de event-body als raw JSON; de keys mapten
         # direct op deze parameters. Handmatige/poll-aanroepen kunnen ook
@@ -1399,6 +1401,8 @@ class PhraseQaVoorvertalingWorkflow:
         ):
             payload = {"poll": True, "lookback_minutes": 3}
         if payload.get("poll_loop"):
+            if processed is not None:
+                payload = dict(payload, processed=processed)
             return await self._poll_loop(payload)
         if payload.get("poll"):
             lookback = int(payload.get("lookback_minutes") or 8)
@@ -1470,7 +1474,16 @@ class PhraseQaVoorvertalingWorkflow:
         interval = int(payload.get("interval_seconds") or 60)
         max_iterations = int(payload.get("max_iterations") or 40)
         iterations = 0
-        processed = 0
+        counter = 0
+        # In-memory dedup (3-12-2026): de SharePoint-state bleek onbetrouwbaar
+        # (item-id verouderd, bestand leeg/unleesbaar), waardoor dezelfde
+        # events elke iteratie opnieuw werden verwerkt en dubbele
+        # kanaalberichten ontstonden. Verwerkte event- en part-uids blijven
+        # nu in het geheugen van deze execution-keten en reizen mee via
+        # continue-as-new. De SharePoint-state is nog alleen best-effort,
+        # voor dedup tegenover directe webhook-runs; lees- en schrijffouten
+        # mogen de verwerking nooit blokkeren.
+        mem_done: set = set(payload.get("processed") or [])
         while True:
             candidates = []
             try:
@@ -1480,34 +1493,56 @@ class PhraseQaVoorvertalingWorkflow:
             except Exception:
                 candidates = []
             if candidates:
-                state = await qa_load_state()
+                state = {"processedEvents": [], "processedParts": []}
+                try:
+                    state = await qa_load_state()
+                except Exception:
+                    state = {"processedEvents": [], "processedParts": []}
                 done_events = set(state.get("processedEvents") or [])
                 done_parts = set(state.get("processedParts") or [])
+                for m in mem_done:
+                    if not isinstance(m, str):
+                        continue
+                    if m.startswith("ev:"):
+                        done_events.add(m[3:])
+                    elif m.startswith("pt:"):
+                        done_parts.add(m[3:])
                 for cand in candidates:
                     ev = cand.get("eventUid")
-                    if ev and ev in done_events:
+                    if ev and (ev in done_events or f"ev:{ev}" in mem_done):
                         continue
                     pl = cand["payload"]
-                    parts = [p for p in pl.get("jobParts", []) if p.get("uid") not in done_parts]
+                    parts = [
+                        p for p in pl.get("jobParts", [])
+                        if p.get("uid") not in done_parts
+                        and f"pt:{p.get('uid')}" not in mem_done
+                    ]
                     if not parts:
                         continue
                     pl = dict(pl, jobParts=parts)
                     if ev:
                         done_events.add(ev)
+                        mem_done.add(f"ev:{ev}")
                     for p in parts:
                         done_parts.add(p.get("uid"))
+                        mem_done.add(f"pt:{p.get('uid')}")
                     # houd de lijsten begrensd
                     if len(done_events) > 2000:
                         done_events = set(sorted(done_events)[-1000:])
                     if len(done_parts) > 4000:
                         done_parts = set(sorted(done_parts)[-2000:])
-                    # Markeer direct als verwerkt en sla op VÓÓR de
-                    # verwerking: voorkomt dubbele verwerking als een
-                    # webhook-run dezelfde job tegelijk oppikt.
+                    if len(mem_done) > 3000:
+                        mem_done = set(sorted(mem_done)[-1500:])
+                    # Markeer direct als verwerkt VÓÓR de verwerking.
+                    # SharePoint-opslag is best-effort: een fout mag de
+                    # verwerking niet blokkeren (dedup blijft via mem_done).
                     state["processedEvents"] = sorted(done_events)
                     state["processedParts"] = sorted(done_parts)
-                    await qa_save_state(state)
-                    processed += 1
+                    try:
+                        await qa_save_state(state)
+                    except Exception:
+                        pass
+                    counter += 1
                     try:
                         await self._process_one(pl)
                     except Exception:
@@ -1518,9 +1553,12 @@ class PhraseQaVoorvertalingWorkflow:
                 or iterations >= max_iterations
             ):
                 workflows.workflow.continue_as_new(
-                    PollerState(event=dict(payload, poll_loop=True))
+                    PollerState(
+                        event=dict(payload, poll_loop=True),
+                        processed=sorted(mem_done),
+                    )
                 )
-                return f"poll-loop: {processed} events verwerkt in {iterations} iteraties; continue-as-new"
+                return f"poll-loop: {counter} events verwerkt in {iterations} iteraties; continue-as-new"
             await qa_sleep(interval)
 
     async def _process_one(self, payload: dict) -> str:
