@@ -4,8 +4,8 @@ Volledig via MCP-connectors (geen losse API-token):
 - phrase_mistral_768b: Phrase TMS lezen en schrijven (tms_read_api,
   tms_write_api, request_upload_url).
 - sharepoint_mcp: Excel-overzicht opslaan in de map "Mistral QA voorvertaling".
-- teams: melding in het kanaal "Phrase updates" met @owner-tag naar de
-  project owner (geen persoonlijke chat meer, Else 2-12-2026).
+- teams: melding in het kanaal "Phrase updates" zonder owner-tag
+  (geen persoonlijke meldingen of chats meer, Else 4-12-2026).
 
 Phrase-webhooks kunnen niet rechtstreeks bij Mistral-webhooks komen (Mistral
 vereist een HMAC-handtekening, Phrase stuurt die niet). Daarom stuurt de
@@ -20,7 +20,7 @@ contentgroep/termbase:
 terminologie, tone of voice (domein + doelgroep), consistentie, interpunctie
 en doeltaalconventies toetsen; correcties terug naar Phrase
 (saveToTransMemory=Confirmed, geen setCompleted, 0 AIU's), Excel naar
-SharePoint, melding met @owner in Teams.
+SharePoint, melding in het Teams-kanaal zonder owner-tag.
 
 De workflow accepteert óók een enkel event-body (dict) voor handmatige tests.
 
@@ -1302,44 +1302,15 @@ async def qa_notify_teams(
         f"\n- Samenvatting correcties: {reasons}"
         + excel_line
     )
-    # @owner-tag als echte Teams-mention in het kanaalbericht (Else,
-    # 2-12-2026): de tag blijft bestaan. Door de meldings-gate (allPtDone)
-    # krijgt de owner nu maar één melding per project, pas als alle
-    # voorvertaalde jobs zijn afgerond, in plaats van één per job.
-    mentions = None
-    if owner_name:
-        content = f"@{owner_name} " + content
-        try:
-            members = _unwrap(await teams.call_tool(
-                tool_name="list_team_members",
-                arguments={"team_id": TEAMS_TEAM_ID, "query": owner_email or owner_name},
-            ))
-            candidates = members if isinstance(members, list) else ((members or {}).get("members") or (members or {}).get("content") or [])
-            member = None
-            for m in candidates:
-                if isinstance(m, dict) and owner_email and (m.get("email") or "").lower() == owner_email.lower():
-                    member = m
-                    break
-            if member is None:
-                for m in candidates:
-                    if isinstance(m, dict) and owner_name.lower() in ((m.get("display_name") or "").lower()):
-                        member = m
-                        break
-            if member and member.get("user_id"):
-                mentions = [{
-                    "user_id": member["user_id"],
-                    "display_name": member.get("display_name") or owner_name,
-                }]
-        except Exception:
-            mentions = None
+    # Geen @owner-mention meer (Else, 4-12-2026): mentions geven de job
+    # owners persoonlijke meldingen. Het bericht gaat uitsluitend naar het
+    # kanaal "Phrase updates", zonder tag van de owner.
     args = {
         "team_id": TEAMS_TEAM_ID,
         "channel_id": TEAMS_CHANNEL_ID,
         "subject": f"Kwaliteitscheck na voorvertaling: {p}",
         "content": content,
     }
-    if mentions:
-        args["mentions"] = mentions
     resp = await teams.call_tool(
         tool_name="post_channel_message",
         arguments=args,
@@ -1355,7 +1326,7 @@ async def qa_notify_teams(
         "poller (webhook-log via Phrase-API, ~60 sec), draait on behalf of de "
         "triggerende gebruiker, volledig via MCP-connectors (Phrase, "
         "SharePoint, Teams); contentgroep + termbase, alle talen, 0 AIU's; "
-        "domein-afhankelijke stijlgids + @owner-tag in de kanaalmelding. "
+        "domein-afhankelijke stijlgids; kanaalmelding zonder owner-tag (geen persoonlijke meldingen, Else 4-12-2026). "
         "Check draait alleen in projecten die voorvertaald worden met Phrase "
         "Language AI of een MT-profiel van een klant (bijv. Thieme); binnen "
         "die projecten gelden zonder contentgroep/termbase de algemene regels "
@@ -1598,7 +1569,7 @@ class PhraseQaVoorvertalingWorkflow:
         filename = await qa_build_xlsx(report)
         excel_url = await qa_upload_sharepoint(filename)
         report["excel"] = {"filename": filename, "url": excel_url}
-        # Geen persoonlijke owner-DM meer (Else, 2-12-2026): alleen de
-        # kanaalmelding in "Phrase updates" met @owner-tag.
+        # Geen persoonlijke owner-DM of -mention meer (Else, 4-12-2026): alleen
+        # de kanaalmelding in "Phrase updates", zonder owner-tag.
         channel = await qa_notify_teams(report)
         return str(channel)
