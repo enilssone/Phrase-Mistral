@@ -1,7 +1,7 @@
 """Kwaliteitscheck direct na Phrase-voorvertaling (Taalcentrum-VU).
 
 Volledig via MCP-connectors (geen losse API-token):
-- phrase_mistral_768b: Phrase TMS lezen en schrijven (tms_read_api,
+- phrase_9311: Phrase TMS lezen en schrijven (tms_read_api,
   tms_write_api, request_upload_url).
 - sharepoint_mcp: Excel-overzicht opslaan in de map "Mistral QA voorvertaling".
 - teams: melding in het kanaal "Phrase updates" zonder owner-tag
@@ -52,7 +52,7 @@ from mistralai.workflows.plugins.mistralai.connectors import (
 )
 from mistralai.workflows.plugins.triggers import TriggerEvent
 
-phrase_connector = connector("phrase_mistral_768b", run_as="auto")
+phrase_connector = connector("phrase_9311", run_as="auto")
 teams_connector = connector("teams", run_as="auto")
 sharepoint_connector = connector("sharepoint_mcp", run_as="auto")
 
