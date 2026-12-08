@@ -748,6 +748,8 @@ async def nj_inspect_bilingual(
     for s, e in outer:
         m = re.search(r'<trans-unit\b[^>]*\bid="([^"]+)"', xml[s:e])
         ids.append(m.group(1) if m else None)
+    numeric = [i for i in ids if i is not None and i.isdigit()]
+    dotted = [i for i in ids if i is not None and not i.isdigit()]
     samples = []
     for want in sample_ids or ['10', '257', '400']:
         for i, (s, e) in enumerate(outer):
@@ -769,6 +771,7 @@ async def nj_inspect_bilingual(
                         'confirmed': (conf.group(1) if conf else None),
                         'alt_trans': unit.count('<alt-trans'),
                         'unit_len': len(unit),
+                        'raw_head': unit[:900],
                     }
                 )
                 break
@@ -779,6 +782,16 @@ async def nj_inspect_bilingual(
             'outer_count': len(outer),
             'first_id': (ids[0] if ids else None),
             'last_id': (ids[-1] if ids else None),
+            'numeric_ids': len(numeric),
+            'dotted_ids': len(dotted),
+            'dotted_examples': dotted[:6],
+            'counts': {
+                'alt_trans': xml.count('<alt-trans'),
+                'target': xml.count('<target'),
+                'seg_source': xml.count('<seg-source'),
+                'all_trans_unit_opens': len(re.findall(r'<trans-unit\b', xml)),
+            },
+            'head_xml': xml[:1000],
             'samples': samples,
         },
         ensure_ascii=False,
