@@ -746,7 +746,7 @@ async def nj_inspect_bilingual(
     outer = list(_iter_outer_units(xml))
     ids = []
     for s, e in outer:
-        m = re.search(r'<trans-unit\b[^>]*\bid="([^"]+)"', xml[s:e])
+        m = re.search(r'<trans-unit\b[^>]*?\bid="([^"]+)"', xml[s:e])
         ids.append(m.group(1) if m else None)
     numeric = [i for i in ids if i is not None and i.isdigit()]
     dotted = [i for i in ids if i is not None and not i.isdigit()]
@@ -764,6 +764,9 @@ async def nj_inspect_bilingual(
                     tail = unit
                 tgt = re.search(r'<target\b[^>]*>(.*?)</target>', tail, flags=re.S)
                 conf = re.search(r'm:confirmed="([^"]*)"', unit)
+                head_part = unit.split('<alt-trans', 1)[0]
+                srcm = re.search(r'<source>(.*?)</source>', head_part, flags=re.S)
+                tgtm = re.search(r'<target\b[^>]*>(.*?)</target>', head_part, flags=re.S)
                 samples.append(
                     {
                         'id': uid_,
@@ -771,7 +774,9 @@ async def nj_inspect_bilingual(
                         'confirmed': (conf.group(1) if conf else None),
                         'alt_trans': unit.count('<alt-trans'),
                         'unit_len': len(unit),
-                        'raw_head': unit[:900],
+                        'src': (srcm.group(1) if srcm else None),
+                        'main_target': (tgtm.group(1) if tgtm else None),
+                        'raw_head': unit[:2500],
                     }
                 )
                 break
