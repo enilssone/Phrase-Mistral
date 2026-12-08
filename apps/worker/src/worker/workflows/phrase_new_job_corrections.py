@@ -532,56 +532,97 @@ async def nj_download_bilingual(
     return xml or ''
 
 
+def _iter_outer_units(xml: str):
+    """Genereert (start, end)-spans van OUTER trans-units.
+
+    Phrase-MXLF bevat geneste trans-units binnen alt-trans (TM/MT-matches);
+    alleen de outer units zijn de eigenlijke segmenten. Depth-telling over
+    openings- en sluittags geeft de juiste spans."""
+    depth = 0
+    start = None
+    for m in re.finditer(r'<trans-unit\b[^>]*>|</trans-unit>', xml):
+        is_close = m.group(0).startswith('</')
+        if not is_close:
+            depth += 1
+            if depth == 1:
+                start = m.start()
+        else:
+            depth -= 1
+            if depth == 0 and start is not None:
+                yield (start, m.end())
+                start = None
+
+
+def _fill_unit(unit: str, t: str) -> str:
+    """Outer target vervangen (na de laatste alt-trans) en confirmed zetten."""
+    if '</alt-trans>' in unit:
+        head, tail = unit.rsplit('</alt-trans>', 1)
+        glue = '</alt-trans>'
+    else:
+        head, tail, glue = '', unit, ''
+    if re.search(r'<target\b[^>]*/>', tail):
+        tail = re.sub(r'<target\b[^>]*/>', '<target>' + t + '</target>', tail, count=1)
+    elif re.search(r'<target\b[^>]*>', tail):
+        tail = re.sub(
+            r'(<target\b[^>]*>).*?(</target>)',
+            lambda mm: mm.group(1) + t + mm.group(2),
+            tail,
+            count=1,
+            flags=re.S,
+        )
+    elif '</seg-source>' in tail:
+        tail = tail.replace(
+            '</seg-source>', '</seg-source><target>' + t + '</target>', 1
+        )
+    else:
+        return unit
+    new = head + glue + tail
+    open_tag = re.search(r'<trans-unit\b[^>]*>', new)
+    if open_tag:
+        tag = open_tag.group(0)
+        if 'm:confirmed' in tag:
+            ntag = re.sub(r'm:confirmed="[^"]*"', 'm:confirmed="1"', tag)
+        else:
+            ntag = tag[:-1] + ' m:confirmed="1">'
+        if ntag != tag:
+            new = new[:open_tag.start()] + ntag + new[open_tag.end():]
+    return new
+
+
 @workflows.activity(
     name='nj-apply-targets', start_to_close_timeout=timedelta(minutes=5)
 )
-async def nj_apply_targets(xml: str, targets: dict) -> str:
-    """Alle trans-unit targets vullen; tags/marks blijven intact
-    (de {N}-notatie in de segmenttekst is de MXLF-marknotatie)."""
+async def nj_apply_targets(xml: str, targets: dict) -> dict:
+    """Alle outer trans-unit targets vullen; tags/marks blijven intact.
 
-    def _fix_unit(m):
-        unit = m.group(0)
+    Outer ids in een Phrase-MXLF zijn plain segmentindexen (0..N); ids met
+    een dubbele punt horen bij geneste alt-trans-matchunits en worden
+    overgeslagen. Gevulde units krijgen m:confirmed="1"."""
+
+    out = []
+    pos = 0
+    replaced = 0
+    unit_count = 0
+    for s, e in _iter_outer_units(xml):
+        unit_count += 1
+        unit = xml[s:e]
         idm = re.search(r'<trans-unit\b[^>]*\bid="([^"]+)"', unit)
-        if not idm:
-            return unit
-        tail_id = idm.group(1).rsplit(':', 1)[-1]
-        try:
-            idx = int(tail_id)
-        except ValueError:
-            return unit
-        tgt = targets.get(str(idx))
+        idx = None
+        if idm:
+            try:
+                idx = int(idm.group(1))
+            except ValueError:
+                idx = None
+        tgt = targets.get(str(idx)) if idx is not None else None
+        out.append(xml[pos:s])
         if tgt is None:
-            return unit
-        t = _escape(str(tgt))
-        # alt-trans (TM/MT-matches) kan ook <target> bevatten: alleen het
-        # eigenlijke target na de laatste </alt-trans> vervangen.
-        if '</alt-trans>' in unit:
-            head, tail = unit.rsplit('</alt-trans>', 1)
+            out.append(unit)
         else:
-            head, tail = '', unit
-        if re.search(r'<target\b[^>]*/>', tail):
-            tail = re.sub(
-                r'<target\b[^>]*/>', '<target>' + t + '</target>', tail, count=1
-            )
-        elif re.search(r'<target\b[^>]*>', tail):
-            tail = re.sub(
-                r'(<target\b[^>]*>).*?(</target>)',
-                lambda mm: mm.group(1) + t + mm.group(2),
-                tail,
-                count=1,
-                flags=re.S,
-            )
-        elif '</seg-source>' in tail:
-            tail = tail.replace(
-                '</seg-source>', '</seg-source><target>' + t + '</target>', 1
-            )
-        else:
-            return unit
-        if head:
-            return head + '</alt-trans>' + tail
-        return tail
-
-    return re.sub(r'<trans-unit\b.*?</trans-unit>', _fix_unit, xml, flags=re.S)
+            out.append(_fill_unit(unit, _escape(str(tgt))))
+            replaced += 1
+        pos = e
+    out.append(xml[pos:])
+    return {'xml': ''.join(out), 'replaced': replaced, 'units': unit_count}
 
 
 @workflows.activity(
@@ -697,44 +738,47 @@ async def nj_verify(
 async def nj_inspect_bilingual(
     project_uid: str, job_uid: str, sample_ids: Any = None
 ) -> str:
-    """Bilingual downloaden en structuur inspecteren (m:level, targets)."""
+    """Bilingual downloaden en outer-structuur inspecteren (ids, targets)."""
     xml = await nj_download_bilingual(project_uid, job_uid)
     if not xml or '<trans-unit' not in xml:
         return json.dumps({'error': 'geen bilingual', 'size': len(xml or '')})
     lvl = re.search(r'm:level="(\d+)"', xml)
-    units = re.findall(r'<trans-unit\b[^>]*\bid="([^"]+)"', xml)
-    samples: list[dict] = []
+    outer = list(_iter_outer_units(xml))
+    ids = []
+    for s, e in outer:
+        m = re.search(r'<trans-unit\b[^>]*\bid="([^"]+)"', xml[s:e])
+        ids.append(m.group(1) if m else None)
+    samples = []
     for want in sample_ids or ['10', '257', '400']:
-        m = re.search(
-            r'<trans-unit\b[^>]*\bid="[^"]*:'
-            + re.escape(str(want))
-            + r'".*?</trans-unit>',
-            xml,
-            flags=re.S,
-        )
-        if not m:
-            continue
-        unit = m.group(0)
-        tgt = re.search(r'</alt-trans>.*?<target\b[^>]*>(.*?)</target>', unit, flags=re.S)
-        if not tgt:
-            tgt = re.search(r'<target\b[^>]*>(.*?)</target>', unit, flags=re.S)
-        conf = re.search(r'm:confirmed="(\d+)"', unit)
-        samples.append(
-            {
-                'id': str(want),
-                'target': (tgt.group(1) if tgt else None),
-                'confirmed': (conf.group(1) if conf else None),
-                'alt_trans': unit.count('<alt-trans'),
-                'unit_len': len(unit),
-            }
-        )
+        for i, (s, e) in enumerate(outer):
+            uid_ = ids[i]
+            if uid_ is None:
+                continue
+            if uid_ == str(want) or uid_.rsplit(':', 1)[-1] == str(want):
+                unit = xml[s:e]
+                if '</alt-trans>' in unit:
+                    tail = unit.rsplit('</alt-trans>', 1)[-1]
+                else:
+                    tail = unit
+                tgt = re.search(r'<target\b[^>]*>(.*?)</target>', tail, flags=re.S)
+                conf = re.search(r'm:confirmed="([^"]*)"', unit)
+                samples.append(
+                    {
+                        'id': uid_,
+                        'target': (tgt.group(1) if tgt else None),
+                        'confirmed': (conf.group(1) if conf else None),
+                        'alt_trans': unit.count('<alt-trans'),
+                        'unit_len': len(unit),
+                    }
+                )
+                break
     return json.dumps(
         {
             'size': len(xml),
             'm_level': (lvl.group(1) if lvl else None),
-            'unit_count': len(units),
-            'first_id': (units[0] if units else None),
-            'last_id': (units[-1] if units else None),
+            'outer_count': len(outer),
+            'first_id': (ids[0] if ids else None),
+            'last_id': (ids[-1] if ids else None),
             'samples': samples,
         },
         ensure_ascii=False,
@@ -796,8 +840,13 @@ class PhraseNewJobCorrectionsWorkflow:
             if not xml or '<trans-unit' not in xml:
                 return 'geen bilingual gedownload van de bronjob'
             filled = await nj_apply_targets(xml, seg['targets'])
+            if not filled.get('replaced'):
+                return (
+                    'geen enkele outer target vervangen in de MXLF; '
+                    'id-formaat onverwacht (inspect-mode draaien)'
+                )
             created = await nj_create_job_from_mxlf(
-                project_uid, filled, new_name, info['target_lang']
+                project_uid, filled['xml'], new_name, info['target_lang']
             )
             new_uid = created.get('uid')
             if not new_uid:
@@ -820,7 +869,7 @@ class PhraseNewJobCorrectionsWorkflow:
                 xml2 = await nj_download_bilingual(project_uid, new_uid)
                 if xml2 and '<trans-unit' in xml2:
                     filled2 = await nj_apply_targets(xml2, seg['targets'])
-                    up = await nj_upload_bilingual(filled2)
+                    up = await nj_upload_bilingual(filled2['xml'])
                     if up.get('ok'):
                         fallback_used = True
                         ver = await nj_verify(
@@ -832,6 +881,8 @@ class PhraseNewJobCorrectionsWorkflow:
                     'new_job_filename': new_name,
                     'segments_total': seg['count'],
                     'corrected_applied': len(seg['corrected']),
+                    'targets_replaced': filled.get('replaced'),
+                    'mxlf_units': filled.get('units'),
                     'fallback_bilingual_upload': fallback_used,
                     'verify': ver,
                 },
@@ -873,7 +924,7 @@ class PhraseNewJobCorrectionsWorkflow:
         if not xml or '<trans-unit' not in xml:
             return f'geen bilingual gedownload voor nieuwe job {new_uid}'
         new_xml = await nj_apply_targets(xml, seg['targets'])
-        up = await nj_upload_bilingual(new_xml)
+        up = await nj_upload_bilingual(new_xml['xml'])
         if not up.get('ok'):
             return f'bilingual upload faalde voor job {new_uid}: {up.get("response")}'
         ver = await nj_verify(project_uid, new_uid, seg['targets'], seg['corrected'])
