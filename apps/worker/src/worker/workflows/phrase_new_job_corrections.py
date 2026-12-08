@@ -1,0 +1,679 @@
+"""Nieuwe Phrase-job met gecorrigeerde vertaling (Taalcentrum-VU).
+
+Gebruik: 2026/2753 Duurzaamheidsstrategie (NWO-I), maar generiek bruikbaar.
+Werkt volledig via de phrase_9311 MCP-connector (geen losse API-token) en
+httpx voor de anonieme JWT-download/-upload-URL's (de worker heeft
+internettoegang; de Vibe-sandbox heeft dat niet):
+1. Alle segmenten van de bronjob lezen (laatste vertaling per index).
+2. Correcties (index -> nieuwe target) uit de input toepassen.
+3. Originele bron-DOCX van de bronjob downloaden en als NIEUWE job in
+   hetzelfde project aanmaken (useProjectFileImportSettings=true ->
+   identieke segmentatie, tags en layout).
+4. Wachten tot de import klaar is.
+5. Bilingual MXLF van de nieuwe job downloaden en ALLE targets vullen
+   met de finale vertaling (laatste versie + correcties); tags blijven
+   intact (de {N}-markeringen in de segmenttekst zijn dezelfde notatie
+   als in het MXLF-bestand).
+6. Bilingual uploaden (v3, saveToTransMemory=Confirmed, geen
+   setCompleted) en de nieuwe job verifiëren door de segmenten
+   terug te lezen.
+"""
+
+import json
+import re
+from datetime import timedelta
+from typing import Any
+
+import mistralai.workflows as workflows
+from mistralai.workflows import Depends
+from mistralai.workflows.plugins.mistralai.connectors import (
+    ToolCallClient,
+    connector,
+    uses_connectors,
+)
+
+phrase_connector = connector("phrase_9311", run_as="auto")
+
+DOCX_MIME = (
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+)
+
+
+# ---------------------------------------------------------------------------
+# Helpers (zelfde patronen als phrase_qa_voorvertaling.py)
+# ---------------------------------------------------------------------------
+
+def _unwrap(resp: Any) -> Any:
+    """ToolCallClient-responses netjes uitpakken naar JSON-data."""
+    if isinstance(resp, dict):
+        if "content" in resp and isinstance(resp["content"], list):
+            parts = []
+            for item in resp["content"]:
+                if isinstance(item, dict) and item.get("text"):
+                    try:
+                        parts.append(json.loads(item["text"]))
+                    except Exception:
+                        parts.append(item["text"])
+                elif isinstance(item, dict):
+                    parts.append(item.get("json", item))
+            if len(parts) == 1:
+                return parts[0]
+            if parts:
+                return parts
+        return resp
+    return resp
+
+
+def _extract_url(value: Any) -> str | None:
+    """Zoekt een downloadbare URL in een tool-respons (resource link)."""
+    if isinstance(value, dict):
+        for key in ("resource_link", "url", "download_url", "web_url", "uri"):
+            v = value.get(key)
+            if isinstance(v, str) and v.startswith("http"):
+                return v
+        for v in value.values():
+            found = _extract_url(v)
+            if found:
+                return found
+    elif isinstance(value, list):
+        for item in value:
+            found = _extract_url(item)
+            if found:
+                return found
+    elif isinstance(value, str) and value.startswith("http") and " " not in value:
+        return value
+    return None
+
+
+def _url_scan(value: Any) -> str | None:
+    """URL uit willekeurige tekst halen (bijv. 'File ready ...: https://...')."""
+    if isinstance(value, str):
+        m = re.search(r"https://[^\s\"'<>]+", value)
+        if m:
+            return m.group(0).rstrip(").,")
+        return None
+    if isinstance(value, dict):
+        for v in value.values():
+            found = _url_scan(v)
+            if found:
+                return found
+    elif isinstance(value, list):
+        for v in value:
+            found = _url_scan(v)
+            if found:
+                return found
+    return None
+
+
+def _extract_text(value: Any) -> str | None:
+    """Zoekt downloadbare inhoud in een tool-respons."""
+    if isinstance(value, dict):
+        if isinstance(value.get("text"), str):
+            return value["text"]
+        if isinstance(value.get("content"), str):
+            return value["content"]
+        for v in value.values():
+            found = _extract_text(v)
+            if found:
+                return found
+    elif isinstance(value, list):
+        for item in value:
+            found = _extract_text(item)
+            if found:
+                return found
+    elif isinstance(value, str) and len(value) > 100 and "<mrk" in value:
+        return value
+    return None
+
+
+def _unescape(t: str) -> str:
+    return t.replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">")
+
+
+def _escape(t: str) -> str:
+    return t.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+
+async def _phrase(phrase: ToolCallClient, tool: str, arguments: dict) -> Any:
+    return _unwrap(await phrase.call_tool(tool_name=tool, arguments=arguments))
+
+
+async def _read_segments(
+    phrase: ToolCallClient, project_uid: str, job_uid: str
+) -> dict[int, dict]:
+    """Alle segmenten lezen; per index de hoogste workflow-level versie."""
+    best: dict[int, dict] = {}
+    begin = 0
+    for _ in range(60):
+        resp = await _phrase(
+            phrase,
+            "tms_read_api",
+            {
+                "method": "GET",
+                "path": f"/api2/v1/projects/{project_uid}/jobs/{job_uid}/segments",
+                "query_params": {"beginIndex": begin, "endIndex": begin + 50},
+            },
+        )
+        segs: list = []
+        if isinstance(resp, dict):
+            segs = resp.get("segments") or []
+        elif isinstance(resp, list):
+            segs = resp
+        if not segs:
+            break
+        max_idx = -1
+        for s in segs:
+            if not isinstance(s, dict):
+                continue
+            try:
+                idx = int(str(s.get("id", "")).rsplit(":", 1)[-1])
+            except Exception:
+                continue
+            if idx > max_idx:
+                max_idx = idx
+            lvl = int(s.get("workflowLevel") or 0)
+            cur = best.get(idx)
+            if cur is None or lvl > cur["lvl"]:
+                best[idx] = {
+                    "lvl": lvl,
+                    "translation": s.get("translation") or "",
+                    "source": s.get("source") or "",
+                    "confirmed": bool(s.get("confirmed")),
+                }
+        if max_idx < begin:
+            break
+        begin += 50
+    return best
+
+
+# ---------------------------------------------------------------------------
+# Activities
+# ---------------------------------------------------------------------------
+
+
+@workflows.activity(name="nj-sleep", start_to_close_timeout=timedelta(minutes=5))
+async def nj_sleep(seconds: int) -> None:
+    import asyncio
+
+    await asyncio.sleep(min(seconds, 240))
+
+
+@workflows.activity(
+    name="nj-fetch-targets", start_to_close_timeout=timedelta(minutes=10)
+)
+async def nj_fetch_targets(
+    project_uid: str,
+    job_uid: str,
+    corrections: Any = None,
+    phrase: ToolCallClient = Depends(phrase_connector),
+) -> dict:
+    """Laatste vertaling per segmentindex + correcties uit de input."""
+    segs = await _read_segments(phrase, project_uid, job_uid)
+    targets = {str(k): v["translation"] for k, v in segs.items()}
+    corrected: list[int] = []
+    for c in corrections or []:
+        if not isinstance(c, dict):
+            continue
+        try:
+            idx = int(c.get("index"))
+        except Exception:
+            continue
+        tgt = c.get("target") or ""
+        if not str(idx) in targets and not tgt:
+            continue
+        targets[str(idx)] = tgt
+        corrected.append(idx)
+    return {
+        "targets": targets,
+        "corrected": sorted(set(corrected)),
+        "count": len(targets),
+    }
+
+
+@workflows.activity(
+    name="nj-get-original", start_to_close_timeout=timedelta(minutes=5)
+)
+async def nj_get_original(
+    project_uid: str, job_uid: str, phrase: ToolCallClient = Depends(phrase_connector)
+) -> dict:
+    """Originele bron-DOCX van de bronjob downloaden (JWT-URL is anoniem)."""
+    import httpx
+
+    job = await _phrase(
+        phrase,
+        "tms_read_api",
+        {
+            "method": "GET",
+            "path": f"/api2/v1/projects/{project_uid}/jobs/{job_uid}",
+        },
+    )
+    if not isinstance(job, dict) or not job.get("uid"):
+        return {"error": f"bronjob niet gevonden: {str(job)[:200]}"}
+    filename = job.get("filename") or "source.docx"
+    target_lang = job.get("targetLang") or ""
+    resp = None
+    for tool in ("tms_read_api", "tms_write_api"):
+        try:
+            resp = await _phrase(
+                phrase,
+                tool,
+                {
+                    "method": "GET",
+                    "path": f"/api2/v1/projects/{project_uid}/jobs/{job_uid}/original",
+                },
+            )
+            if resp and not (isinstance(resp, dict) and resp.get("error")):
+                break
+        except Exception as exc:  # noqa: BLE001
+            resp = {"exc": str(exc)}
+    url = _extract_url(resp) or _url_scan(resp)
+    data = None
+    if url:
+        async with httpx.AsyncClient(timeout=300, follow_redirects=True) as http:
+            r = await http.get(url)
+            r.raise_for_status()
+            data = r.content
+    if not data:
+        return {"error": f"origineel bestand niet gedownload: {str(resp)[:300]}"}
+    safe = re.sub(r"[^A-Za-z0-9._ -]+", "_", filename) or "source.docx"
+    path = "/tmp/" + safe
+    with open(path, "wb") as fh:
+        fh.write(data)
+    return {
+        "path": path,
+        "filename": filename,
+        "target_lang": target_lang,
+        "size": len(data),
+    }
+
+
+def _find_job_uid(value: Any) -> str | None:
+    """Zoekt een job-object-uid in een create-job-response (heuristic)."""
+    if isinstance(value, dict):
+        uid = value.get("uid")
+        if (
+            isinstance(uid, str)
+            and len(uid) >= 10
+            and ("filename" in value or "targetLang" in value or "status" in value)
+        ):
+            return uid
+        for v in value.values():
+            found = _find_job_uid(v)
+            if found:
+                return found
+    elif isinstance(value, list):
+        for v in value:
+            found = _find_job_uid(v)
+            if found:
+                return found
+    return None
+
+
+@workflows.activity(
+    name="nj-create-job", start_to_close_timeout=timedelta(minutes=10)
+)
+async def nj_create_job(
+    project_uid: str,
+    docx_path: str,
+    filename: str,
+    target_lang: str,
+    source_job_uid: str,
+    phrase: ToolCallClient = Depends(phrase_connector),
+) -> dict:
+    """Nieuwe job in hetzelfde project van exact het originele DOCX."""
+    import httpx
+
+    with open(docx_path, "rb") as fh:
+        data = fh.read()
+    up = await _phrase(
+        phrase,
+        "request_upload_url",
+        {"filename": filename, "content_type": DOCX_MIME},
+    )
+    upload_url = None
+    if isinstance(up, dict):
+        upload_url = up.get("upload_url")
+    upload_url = upload_url or _extract_url(up) or _url_scan(up)
+    if not upload_url:
+        return {"error": f"geen upload-url: {str(up)[:300]}"}
+    file_handle = None
+    async with httpx.AsyncClient(timeout=300) as http:
+        r = await http.put(upload_url, content=data, headers={"Content-Type": DOCX_MIME})
+        if r.status_code not in (200, 201):
+            return {"error": f"upload bytes {r.status_code}: {r.text[:200]}"}
+        try:
+            file_handle = r.json().get("file_handle")
+        except Exception:  # noqa: BLE001
+            file_handle = None
+    if not file_handle:
+        return {"error": "geen file_handle van upload"}
+    header = json.dumps(
+        {"targetLangs": [target_lang], "useProjectFileImportSettings": True}
+    )
+    resp = await _phrase(
+        phrase,
+        "tms_write_api",
+        {
+            "method": "POST",
+            "path": f"/api2/v1/projects/{project_uid}/jobs",
+            "headers": {"Memsource": header},
+            "file_handle": file_handle,
+        },
+    )
+    new_uid = _find_job_uid(resp)
+    if not new_uid and isinstance(resp, dict) and isinstance(resp.get("asyncRequest"), dict):
+        async_id = resp["asyncRequest"].get("id")
+        if async_id:
+            wr = await _phrase(
+                phrase, "tms_wait_async", {"async_request_id": int(async_id)}
+            )
+            new_uid = _find_job_uid(wr)
+    if not new_uid:
+        # Fallback: nieuwste job met hetzelfde bestand, exclusief de bronjob.
+        jl = await _phrase(
+            phrase,
+            "tms_read_api",
+            {
+                "method": "GET",
+                "path": f"/api2/v1/projects/{project_uid}/jobs",
+                "query_params": {"pageNumber": 0, "pageSize": 50},
+            },
+        )
+        jobs: list = []
+        if isinstance(jl, dict):
+            jobs = jl.get("content") or []
+        base_name = filename.rsplit(".", 1)[0]
+        cands = [
+            j
+            for j in jobs
+            if isinstance(j, dict)
+            and j.get("uid") != source_job_uid
+            and (j.get("filename") or "").rsplit(".", 1)[0] == base_name
+        ]
+        if cands:
+            cands.sort(key=lambda j: str(j.get("dateCreated") or ""))
+            new_uid = cands[-1].get("uid")
+    return {"uid": new_uid, "raw": str(resp)[:300]}
+
+
+@workflows.activity(name="nj-job-status", start_to_close_timeout=timedelta(minutes=2))
+async def nj_job_status(
+    project_uid: str, job_uid: str, phrase: ToolCallClient = Depends(phrase_connector)
+) -> dict:
+    job = await _phrase(
+        phrase,
+        "tms_read_api",
+        {"method": "GET", "path": f"/api2/v1/projects/{project_uid}/jobs/{job_uid}"},
+    )
+    if not isinstance(job, dict):
+        return {"import": None, "status": None, "imported": False}
+    imp = job.get("importStatus") or {}
+    return {
+        "import": imp.get("status"),
+        "status": job.get("status"),
+        "imported": bool(job.get("imported")),
+    }
+
+
+@workflows.activity(
+    name="nj-download-bilingual", start_to_close_timeout=timedelta(minutes=5)
+)
+async def nj_download_bilingual(
+    project_uid: str, job_uid: str, phrase: ToolCallClient = Depends(phrase_connector)
+) -> str:
+    """Bilingual MXLF van een job downloaden (JWT-URL is anoniem)."""
+    import httpx
+
+    resp = await _phrase(
+        phrase,
+        "tms_write_api",
+        {
+            "method": "POST",
+            "path": f"/api2/v1/projects/{project_uid}/jobs/bilingualFile",
+            "query_params": {"format": "MXLF"},
+            "body": {"jobs": [{"uid": job_uid}]},
+        },
+    )
+    xml = _extract_text(resp)
+    if not xml:
+        url = _extract_url(resp) or _url_scan(resp)
+        if url:
+            async with httpx.AsyncClient(timeout=300, follow_redirects=True) as http:
+                r = await http.get(url)
+                r.raise_for_status()
+                xml = r.text
+    return xml or ""
+
+
+@workflows.activity(
+    name="nj-apply-targets", start_to_close_timeout=timedelta(minutes=5)
+)
+async def nj_apply_targets(xml: str, targets: dict) -> str:
+    """Alle trans-unit targets vullen; tags/marks blijven intact
+    (de {N}-notatie in de segmenttekst is de MXLF-marknotatie)."""
+
+    def _fix_unit(m):
+        unit = m.group(0)
+        idm = re.search(r'<trans-unit\b[^>]*\bid="([^"]+)"', unit)
+        if not idm:
+            return unit
+        tail_id = idm.group(1).rsplit(":", 1)[-1]
+        try:
+            idx = int(tail_id)
+        except ValueError:
+            return unit
+        tgt = targets.get(str(idx))
+        if tgt is None:
+            return unit
+        t = _escape(str(tgt))
+        # alt-trans (TM/MT-matches) kan ook <target> bevatten: alleen het
+        # eigenlijke target na de laatste </alt-trans> vervangen.
+        if "</alt-trans>" in unit:
+            head, tail = unit.rsplit("</alt-trans>", 1)
+        else:
+            head, tail = "", unit
+        if re.search(r"<target\b[^>]*/>", tail):
+            tail = re.sub(
+                r"<target\b[^>]*/>", "<target>" + t + "</target>", tail, count=1
+            )
+        elif re.search(r"<target\b[^>]*>", tail):
+            tail = re.sub(
+                r"(<target\b[^>]*>).*?(</target>)",
+                lambda mm: mm.group(1) + t + mm.group(2),
+                tail,
+                count=1,
+                flags=re.S,
+            )
+        elif "</seg-source>" in tail:
+            tail = tail.replace(
+                "</seg-source>", "</seg-source><target>" + t + "</target>", 1
+            )
+        else:
+            return unit
+        if head:
+            return head + "</alt-trans>" + tail
+        return tail
+
+    return re.sub(r"<trans-unit\b.*?</trans-unit>", _fix_unit, xml, flags=re.S)
+
+
+@workflows.activity(
+    name="nj-upload-bilingual", start_to_close_timeout=timedelta(minutes=15)
+)
+async def nj_upload_bilingual(
+    xml: str, phrase: ToolCallClient = Depends(phrase_connector)
+) -> dict:
+    """Corrected MXLF uploaden (v3, async) met de bewezen route."""
+    import httpx
+
+    up = await _phrase(
+        phrase,
+        "request_upload_url",
+        {"filename": "corrected.mxlf", "content_type": "application/xml"},
+    )
+    upload_url = None
+    if isinstance(up, dict):
+        upload_url = up.get("upload_url")
+    upload_url = upload_url or _extract_url(up) or _url_scan(up)
+    if not upload_url:
+        return {"ok": False, "response": f"geen upload-url: {str(up)[:200]}"}
+    file_handle = None
+    async with httpx.AsyncClient(timeout=300) as http:
+        r = await http.put(upload_url, content=xml.encode("utf-8"))
+        if r.status_code not in (200, 201):
+            return {"ok": False, "response": f"upload bytes {r.status_code}"}
+        try:
+            file_handle = r.json().get("file_handle")
+        except Exception:  # noqa: BLE001
+            file_handle = None
+    if not file_handle and isinstance(up, dict):
+        file_handle = up.get("file_handle") or up.get("fileHandle")
+    if not file_handle:
+        return {"ok": False, "response": "geen file_handle van upload"}
+    ur = await _phrase(
+        phrase,
+        "tms_write_api",
+        {
+            "method": "POST",
+            "path": "/api2/v3/bilingualFiles",
+            "query_params": {"saveToTransMemory": "Confirmed", "setCompleted": "false"},
+            "file_handle": file_handle,
+        },
+    )
+    ok = isinstance(ur, dict) and ur.get("error") is None
+    if ok and isinstance(ur, dict) and isinstance(ur.get("asyncRequest"), dict):
+        async_id = ur["asyncRequest"].get("id")
+        if async_id:
+            try:
+                wr = await _phrase(
+                    phrase, "tms_wait_async", {"async_request_id": int(async_id)}
+                )
+                if isinstance(wr, dict):
+                    env = wr.get("asyncResponse") or {}
+                    if env.get("errorCode"):
+                        ok = False
+                        ur = dict(
+                            ur, error=env.get("errorDesc") or env.get("errorCode")
+                        )
+            except Exception:  # noqa: BLE001
+                pass
+    return {"ok": ok, "response": str(ur)[:300]}
+
+
+@workflows.activity(name="nj-verify", start_to_close_timeout=timedelta(minutes=10))
+async def nj_verify(
+    project_uid: str,
+    job_uid: str,
+    targets: dict,
+    corrected: Any = None,
+    phrase: ToolCallClient = Depends(phrase_connector),
+) -> dict:
+    """Segmenten van de nieuwe job teruglezen en vergelijken."""
+    segs = await _read_segments(phrase, project_uid, job_uid)
+    mismatches: list[dict] = []
+    for key, want in targets.items():
+        try:
+            idx = int(key)
+        except Exception:
+            continue
+        got = segs.get(idx, {}).get("translation", "")
+        if (got or "") != (want or ""):
+            mismatches.append(
+                {
+                    "index": idx,
+                    "expected": (want or "")[:80],
+                    "got": (got or "")[:80],
+                }
+            )
+    corrected = [int(i) for i in (corrected or [])]
+    corrected_ok = sum(
+        1
+        for i in corrected
+        if segs.get(i, {}).get("translation", "") == (targets.get(str(i)) or "")
+    )
+    return {
+        "segments": len(segs),
+        "expected": len(targets),
+        "mismatch_count": len(mismatches),
+        "mismatches": mismatches[:20],
+        "corrected_total": len(corrected),
+        "corrected_ok": corrected_ok,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Workflow
+# ---------------------------------------------------------------------------
+
+
+@workflows.workflow.define(
+    name="phrase-new-job-corrections",
+    workflow_display_name="Nieuwe Phrase-job met correcties",
+    workflow_description=(
+        "Maakt in een Phrase-project een nieuwe job aan van exact het "
+        "originele bronbestand (identieke segmentatie, tags en layout) en "
+        "vult alle targets met de laatste vertaling plus opgegeven "
+        "correcties (bilingual upload, saveToTransMemory=Confirmed, geen "
+        "setCompleted). Draait via de phrase_9311-connector; httpx voor de "
+        "anonieme JWT-URL's."
+    ),
+    on_behalf_of=True,
+)
+@uses_connectors(phrase_connector)
+class PhraseNewJobCorrectionsWorkflow:
+    @workflows.workflow.entrypoint
+    async def run(
+        self,
+        project_uid: str = "",
+        job_uid: str = "",
+        corrections: Any = None,
+        filename_suffix: str = " - review",
+    ) -> str:
+        if not project_uid or not job_uid:
+            return (
+                "input vereist: project_uid en job_uid "
+                "(corrections: lijst {index, target})"
+            )
+        seg = await nj_fetch_targets(project_uid, job_uid, corrections or [])
+        if not seg.get("count"):
+            return "geen segmenten gevonden in de bronjob"
+        orig = await nj_get_original(project_uid, job_uid)
+        if orig.get("error"):
+            return "fout bij origineel bestand: " + str(orig["error"])
+        filename = orig["filename"]
+        if "." in filename:
+            base, ext = filename.rsplit(".", 1)
+        else:
+            base, ext = filename, "docx"
+        new_name = f"{base}{filename_suffix}.{ext}"
+        created = await nj_create_job(
+            project_uid, orig["path"], new_name, orig["target_lang"], job_uid
+        )
+        new_uid = created.get("uid")
+        if not new_uid:
+            return "job niet aangemaakt: " + str(created)[:400]
+        status = ""
+        for _ in range(40):
+            await nj_sleep(10)
+            st = await nj_job_status(project_uid, new_uid)
+            status = st.get("import") or st.get("status") or ""
+            if status == "ERROR":
+                return f"import van de nieuwe job faalde ({new_uid})"
+            if status in ("OK",) or st.get("imported"):
+                break
+        xml = await nj_download_bilingual(project_uid, new_uid)
+        if not xml or "<trans-unit" not in xml:
+            return f"geen bilingual gedownload voor nieuwe job {new_uid}"
+        new_xml = await nj_apply_targets(xml, seg["targets"])
+        up = await nj_upload_bilingual(new_xml)
+        if not up.get("ok"):
+            return f"bilingual upload faalde voor job {new_uid}: {up.get('response')}"
+        ver = await nj_verify(project_uid, new_uid, seg["targets"], seg["corrected"])
+        summary = {
+            "new_job_uid": new_uid,
+            "new_job_filename": new_name,
+            "segments_total": seg["count"],
+            "corrected_applied": len(seg["corrected"]),
+            "verify": ver,
+        }
+        return json.dumps(summary, ensure_ascii=False)
