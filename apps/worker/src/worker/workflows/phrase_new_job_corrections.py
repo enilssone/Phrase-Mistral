@@ -601,6 +601,54 @@ async def nj_verify(
     }
 
 
+@workflows.activity(
+    name="nj-inspect-bilingual", start_to_close_timeout=timedelta(minutes=5)
+)
+async def nj_inspect_bilingual(
+    project_uid: str, job_uid: str, sample_ids: Any = None
+) -> str:
+    """Bilingual downloaden en structuur inspecteren (m:level, targets)."""
+    xml = await nj_download_bilingual(project_uid, job_uid)
+    if not xml or "<trans-unit" not in xml:
+        return json.dumps({"error": "geen bilingual", "size": len(xml or "")})
+    lvl = re.search(r'm:level="(\d+)"', xml)
+    units = re.findall(r"<trans-unit\b[^>]*\bid="([^"]+)"", xml)
+    samples: list[dict] = []
+    for want in sample_ids or ["10", "257", "400"]:
+        m = re.search(
+            r'<trans-unit\b[^>]*\bid="[^"]*:' + re.escape(str(want)) + r'".*?</trans-unit>',
+            xml,
+            flags=re.S,
+        )
+        if not m:
+            continue
+        unit = m.group(0)
+        tgt = re.search(r"</alt-trans>.*?<target\b[^>]*>(.*?)</target>", unit, flags=re.S)
+        if not tgt:
+            tgt = re.search(r"<target\b[^>]*>(.*?)</target>", unit, flags=re.S)
+        conf = re.search(r'm:confirmed="(\d+)"', unit)
+        samples.append(
+            {
+                "id": str(want),
+                "target": (tgt.group(1) if tgt else None),
+                "confirmed": (conf.group(1) if conf else None),
+                "alt_trans": unit.count("<alt-trans"),
+                "unit_len": len(unit),
+            }
+        )
+    return json.dumps(
+        {
+            "size": len(xml),
+            "m_level": (lvl.group(1) if lvl else None),
+            "unit_count": len(units),
+            "first_id": (units[0] if units else None),
+            "last_id": (units[-1] if units else None),
+            "samples": samples,
+        },
+        ensure_ascii=False,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Workflow
 # ---------------------------------------------------------------------------
@@ -628,7 +676,13 @@ class PhraseNewJobCorrectionsWorkflow:
         job_uid: str = "",
         corrections: Any = None,
         filename_suffix: str = " - review",
+        mode: str = "run",
+        sample_ids: Any = None,
     ) -> str:
+        if mode in ("inspect", "inspect-new"):
+            return await nj_inspect_bilingual(
+                project_uid, job_uid, sample_ids or ["10", "257", "400"]
+            )
         if not project_uid or not job_uid:
             return (
                 "input vereist: project_uid en job_uid "
