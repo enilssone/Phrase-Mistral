@@ -554,29 +554,29 @@ def _iter_outer_units(xml: str):
 
 
 def _fill_unit(unit: str, t: str) -> str:
-    """Outer target vervangen (na de laatste alt-trans) en confirmed zetten."""
-    if '</alt-trans>' in unit:
-        head, tail = unit.rsplit('</alt-trans>', 1)
-        glue = '</alt-trans>'
-    else:
-        head, tail, glue = '', unit, ''
-    if re.search(r'<target\b[^>]*/>', tail):
-        tail = re.sub(r'<target\b[^>]*/>', '<target>' + t + '</target>', tail, count=1)
-    elif re.search(r'<target\b[^>]*>', tail):
-        tail = re.sub(
+    """Outer target vervangen (vóór de eerste alt-trans) en confirmed zetten.
+
+    In Phrase-MXLF staat de eigenlijke segmenttarget direct na <source>,
+    vóór de alt-trans-blokken (MT/TM-matches)."""
+    head = unit.split('<alt-trans', 1)[0]
+    rest = unit[len(head):]
+    if re.search(r'<target\b[^>]*/>', head):
+        head = re.sub(r'<target\b[^>]*/>', '<target>' + t + '</target>', head, count=1)
+    elif re.search(r'<target\b[^>]*>', head):
+        head = re.sub(
             r'(<target\b[^>]*>).*?(</target>)',
             lambda mm: mm.group(1) + t + mm.group(2),
-            tail,
+            head,
             count=1,
             flags=re.S,
         )
-    elif '</seg-source>' in tail:
-        tail = tail.replace(
+    elif '</seg-source>' in head:
+        head = head.replace(
             '</seg-source>', '</seg-source><target>' + t + '</target>', 1
         )
     else:
         return unit
-    new = head + glue + tail
+    new = head + rest
     open_tag = re.search(r'<trans-unit\b[^>]*>', new)
     if open_tag:
         tag = open_tag.group(0)
@@ -606,11 +606,11 @@ async def nj_apply_targets(xml: str, targets: dict) -> dict:
     for s, e in _iter_outer_units(xml):
         unit_count += 1
         unit = xml[s:e]
-        idm = re.search(r'<trans-unit\b[^>]*\bid="([^"]+)"', unit)
+        idm = re.search(r'<trans-unit\b[^>]*?\bid="([^"]+)"', unit)
         idx = None
         if idm:
             try:
-                idx = int(idm.group(1))
+                idx = int(idm.group(1).rsplit(':', 1)[-1])
             except ValueError:
                 idx = None
         tgt = targets.get(str(idx)) if idx is not None else None
