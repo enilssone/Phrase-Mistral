@@ -733,6 +733,53 @@ async def nj_verify(
 
 
 @workflows.activity(
+    name='nj-scan-style', start_to_close_timeout=timedelta(minutes=10)
+)
+async def nj_scan_style(
+    project_uid: str,
+    new_job: str,
+    src_job: str,
+    phrase: ToolCallClient = Depends(phrase_connector),
+) -> str:
+    """Stijlscan (formeel, schrijwwijzer) + vergelijking nieuw t.o.v. bronjob."""
+    segs_new = await _read_segments(phrase, project_uid, new_job)
+    segs_src = await _read_segments(phrase, project_uid, src_job)
+    diffs = []
+    for k, v in segs_new.items():
+        sv = segs_src.get(k)
+        if sv is None or sv['translation'] != v['translation']:
+            diffs.append(k)
+    flags = []
+    for k, v in segs_new.items():
+        t = v['translation']
+        hits = []
+        if re.search(r'\b(you|your|yours)\b', t, flags=re.I):
+            hits.append('you/your')
+        if re.search(
+            r"\b(don't|can't|won't|it's|we're|isn't|doesn't|didn't|let's|we've)\b",
+            t,
+            flags=re.I,
+        ):
+            hits.append('contractie')
+        if re.search(r'\b(stuff|kind of|lots of)\b', t, flags=re.I):
+            hits.append('spreektaal')
+        if re.search(r'NWO-I\s+Office', t):
+            hits.append('Office met hoofdletter')
+        if hits:
+            flags.append({'index': k, 'hits': hits, 'text': t[:140]})
+    return json.dumps(
+        {
+            'segments_new': len(segs_new),
+            'segments_src': len(segs_src),
+            'diffs_vs_src': len(diffs),
+            'diff_indices': sorted(diffs),
+            'stijlflags': flags,
+        },
+        ensure_ascii=False,
+    )
+
+
+@workflows.activity(
     name='nj-inspect-bilingual', start_to_close_timeout=timedelta(minutes=5)
 )
 async def nj_inspect_bilingual(
@@ -832,6 +879,8 @@ class PhraseNewJobCorrectionsWorkflow:
         mode: str = 'copy',
         sample_ids: Any = None,
     ) -> str:
+        if mode == 'scan' and sample_ids:
+            return await nj_scan_style(project_uid, job_uid, str(sample_ids[0]))
         if mode in ('inspect', 'inspect-new'):
             return await nj_inspect_bilingual(
                 project_uid, job_uid, sample_ids or ['10', '257', '400']
