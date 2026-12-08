@@ -63,6 +63,8 @@ sharepoint_connector = connector("sharepoint_mcp", run_as="auto")
 STYLE_GUIDE_GENERAL = (
     "Bewaar de betekenis exact; voeg niets toe, laat niets weg en verzin niets. "
     "Volg terminologie, termbases en stijlgidsen met hoogste prioriteit. "
+    "Implementeer uitsluitend goedgekeurde terminologie uit de termbase of "
+    "MT-glossary; verzin nooit zelf termen, synoniemen of eigen vertalingen. "
     "Houd tags, placeholders, variabelen, markup, links, maten, datums en "
     "productnamen intact. Gebruik consistente terminologie. "
     "De toon moet passen bij contenttype en domein. "
@@ -817,7 +819,8 @@ async def qa_style_llm_check(
         + tm_instruction
         + "\n\nSegmenten:\n"
         + "\n".join(tm_lines)
-        + '\n\nAntwoord alleen met JSON: {"corrections":[{"index":<getal>,"original":"...","corrected":"...","reason":"..."}]}. '
+        + '\n\nHardelijke terminologie-eis: gebruik uitsluitend goedgekeurde termen uit de termbase/MT-glossary; verzin nooit zelf terminologie of synoniemen. Ontbreekt een goedgekeurde term, laat de terminologie dan ongewijzigd en meld het alleen in reason. '
+        '\n\nAntwoord alleen met JSON: {"corrections":[{"index":<getal>,"original":"...","corrected":"...","reason":"..."}]}. '
         "Neem alleen segmenten op die daadwerkelijk tegen de stijlregels ingaan of waar een "
         "TM-referentie een betere, passende formulering geeft; pas verder niets aan "
         "en vertaal niets opnieuw."
@@ -970,6 +973,21 @@ async def qa_check_job(
         "grammaticaal nodig) en of formuleringen natuurlijk en idiomatisch "
         "zijn. Corrigeer alleen duidelijke fouten; twijfelgevallen laat je "
         "ongewijzigd en vermeld je als bevinding."
+    )
+    # Terminologie (Else, 8-12-2026): ALLEEN goedgekeurde termen uit
+    # termbase/MT-glossary implementeren, nooit zelf verzinnen.
+    if terms:
+        base_llm_rules.append(
+            "goedgekeurde terminologie (termbase/MT-glossary): "
+            + "; ".join(str(t) for t in terms[:120])
+        )
+    base_llm_rules.append(
+        "terminologie-regels (streng): implementeer uitsluitend goedgekeurde "
+        "termen uit de termbase of MT-glossary (en alleen als referentie "
+        "TM-matches). Verzin NOOIT zelf terminologie of synoniemen en vervang "
+        "geen gebruikte term door een eigen keuze. Is er geen goedgekeurde "
+        "term voor een begrip, laat de terminologie van de voorvertaling dan "
+        "ongewijzigd en vermeld het uitsluitend als bevinding (reason)."
     )
 
     for part in completed:
