@@ -1139,6 +1139,22 @@ async def qa_check_job(
                         r"<target>(.*?)</target>", _rebuild_target, holder["xml"], flags=re.S
                     )
 
+            # Detectie (Else, 8-12-2026): lege voorvertaling. Als alle
+            # target-segmenten leeg zijn, was er niets te controleren; dat
+            # expliciet melden i.p.v. een "schoon" rapport zonder uitleg.
+            if unit_rows and not any((r.get("original") or "").strip() for r in unit_rows):
+                reason = (
+                    "voorvertaling leeg: alle target-segmenten zijn leeg; "
+                    "controleer of de PLAI/MT-voorvertaling voor deze job "
+                    "daadwerkelijk is uitgevoerd"
+                )
+                results.append({
+                    "part": part_id, "targetLang": target_lang,
+                    "rows": [], "reasons": [reason], "uploaded": False,
+                    "clean": True, "empty_pretranslation": True,
+                })
+                continue
+
             changed_rows = [r for r in unit_rows if r["reasons"]]
             if not part_reasons:
                 results.append({
