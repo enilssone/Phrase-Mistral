@@ -629,7 +629,9 @@ async def nj_apply_targets(xml: str, targets: dict) -> dict:
     name='nj-upload-bilingual', start_to_close_timeout=timedelta(minutes=15)
 )
 async def nj_upload_bilingual(
-    xml: str, phrase: ToolCallClient = Depends(phrase_connector)
+    xml: str,
+    save_tm: bool = True,
+    phrase: ToolCallClient = Depends(phrase_connector),
 ) -> dict:
     """Corrected MXLF uploaden (v3, async) met de bewezen route."""
     import httpx
@@ -665,7 +667,7 @@ async def nj_upload_bilingual(
             'method': 'POST',
             'path': '/api2/v3/bilingualFiles',
             'query_params': {
-                'saveToTransMemory': 'Confirmed',
+                'saveToTransMemory': ('Confirmed' if save_tm else 'None'),
                 'setCompleted': 'false',
             },
             'file_handle': file_handle,
@@ -879,6 +881,35 @@ class PhraseNewJobCorrectionsWorkflow:
         mode: str = 'copy',
         sample_ids: Any = None,
     ) -> str:
+        if mode == 'refill' and sample_ids:
+            # Bestaande job opnieuw vullen: targets = hoogste level van de
+            # bronjob (sample_ids[0]) + correcties; bilingual-upload in de
+            # doeljob (job_uid). Zonder TM-schrijving (nog niet definitief).
+            seg = await nj_fetch_targets(project_uid, str(sample_ids[0]), corrections or [])
+            if not seg.get('count'):
+                return 'geen segmenten gevonden in de bronjob'
+            xml = await nj_download_bilingual(project_uid, job_uid)
+            if not xml or '<trans-unit' not in xml:
+                return 'geen bilingual gedownload van de doeljob'
+            filled = await nj_apply_targets(xml, seg['targets'])
+            if not filled.get('replaced'):
+                return 'geen enkele target vervangen (inspect draaien)'
+            up = await nj_upload_bilingual(filled['xml'], save_tm=False)
+            if not up.get('ok'):
+                return 'bilingual upload faelde: ' + str(up.get('response'))
+            ver = await nj_verify(
+                project_uid, job_uid, seg['targets'], seg['corrected']
+            )
+            return json.dumps(
+                {
+                    'targets_replaced': filled.get('replaced'),
+                    'mxlf_units': filled.get('units'),
+                    'corrected_applied': len(seg['corrected']),
+                    'upload_ok': up.get('ok'),
+                    'verify': ver,
+                },
+                ensure_ascii=False,
+            )
         if mode == 'scan' and sample_ids:
             return await nj_scan_style(project_uid, job_uid, str(sample_ids[0]))
         if mode in ('inspect', 'inspect-new'):
