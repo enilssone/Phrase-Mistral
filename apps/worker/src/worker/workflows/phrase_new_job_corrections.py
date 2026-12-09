@@ -897,6 +897,15 @@ class PhraseNewJobCorrectionsWorkflow:
             up = await nj_upload_bilingual(filled['xml'], save_tm=False)
             if not up.get('ok'):
                 return 'bilingual upload faelde: ' + str(up.get('response'))
+            # Tweede upload op workflowlevel 2: level-2-segmenten die al
+            # confirmed waren blokkeren doorkoppeling van level 1 naar 3.
+            # Een bevestigde level-2-target koppelt door naar level 3.
+            await nj_sleep(5)
+            xml2 = re.sub(r'm:level="\\d+"', 'm:level="2"', filled['xml'], count=1)
+            up2 = await nj_upload_bilingual(xml2, save_tm=False)
+            if not up2.get('ok'):
+                return 'bilingual upload (level 2) faelde: ' + str(up2.get('response'))
+            await nj_sleep(10)
             ver = await nj_verify(
                 project_uid, job_uid, seg['targets'], seg['corrected']
             )
