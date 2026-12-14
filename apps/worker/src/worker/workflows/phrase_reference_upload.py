@@ -1,4 +1,3 @@
-
 """Koppelt een base64-gecodeerd bestand als reference aan een Phrase-project.
 
 Route: phrase_9311 connector (request_upload_url + tms_write_api) en httpx
@@ -122,11 +121,6 @@ async def phrase_ref_upload(
     }
 
 
-@workflows.workflow.define(
-    name='phrase-reference-upload',
-    workflow_display_name='Phrase reference upload',
-    workflow_description='Koppelt een base64-bestand als reference aan een Phrase-project.',
-)
 @workflows.workflow.define(
     name='phrase-reference-upload',
     workflow_display_name='Phrase reference upload',
