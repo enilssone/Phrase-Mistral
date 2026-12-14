@@ -1,9 +1,8 @@
+"""Koppelt een rapportbestand uit SharePoint als reference aan een Phrase-project.
 
-
-"""Koppelt een base64-gecodeerd bestand als reference aan een Phrase-project.
-
-Route: phrase_9311 connector (request_upload_url + tms_write_api) en httpx
-voor de anonieme PUT naar de JWT-upload-URL.
+Route: sharepoint_mcp connector (read_binary_file) voor de bestandsbytes,
+phrase_9311 connector (request_upload_url + tms_write_api) voor de upload,
+httpx voor de anonieme PUT naar de JWT-upload-URL.
 """
 
 import base64
@@ -19,6 +18,7 @@ from mistralai.workflows.plugins.mistralai.connectors import (
 )
 
 phrase_connector = connector('phrase_9311', run_as='auto')
+sharepoint_connector = connector('sharepoint_mcp', run_as='auto')
 
 XLSX_MIME = (
     'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'
@@ -65,7 +65,7 @@ def _extract_url(value: Any) -> str | None:
     return None
 
 
-async def _phrase(phrase: ToolCallClient, tool: str, arguments: dict) -> Any:
+async def _call(phrase: ToolCallClient, tool: str, arguments: dict) -> Any:
     return _unwrap(await phrase.call_tool(tool_name=tool, arguments=arguments))
 
 
@@ -73,13 +73,39 @@ async def _phrase(phrase: ToolCallClient, tool: str, arguments: dict) -> Any:
 async def phrase_ref_upload(
     project_uid: str,
     filename: str,
-    file_b64: str,
     note: str,
+    sp_drive_id: str,
+    sp_item_id: str,
     phrase: ToolCallClient = Depends(phrase_connector),
+    sharepoint: ToolCallClient = Depends(sharepoint_connector),
 ) -> dict:
     import httpx
 
-    up = await _phrase(
+    # 1. Bestandsbytes uit SharePoint
+    sf = await _call(
+        sharepoint,
+        'read_binary_file',
+        {'drive_id': sp_drive_id, 'item_id': sp_item_id},
+    )
+    data = None
+    if isinstance(sf, dict):
+        b64 = sf.get('content')
+        if isinstance(b64, str) and b64:
+            data = base64.b64decode(b64)
+    if data is None:
+        link = _extract_url(sf)
+        if not link:
+            return {'ok': False, 'error': f'geen bestandsinhoud van SharePoint: {str(sf)[:200]}'}
+        async with httpx.AsyncClient(timeout=300) as http:
+            r = await http.get(link)
+            if r.status_code != 200:
+                return {'ok': False, 'error': f'SharePoint-download HTTP {r.status_code}'}
+            data = r.content
+    if not data:
+        return {'ok': False, 'error': 'SharePoint-bestand is leeg'}
+
+    # 2. Upload-URL en PUT
+    up = await _call(
         phrase,
         'request_upload_url',
         {'filename': filename, 'content_type': XLSX_MIME},
@@ -91,7 +117,6 @@ async def phrase_ref_upload(
     if not upload_url:
         return {'ok': False, 'error': f'geen upload-url: {str(up)[:200]}'}
 
-    data = base64.b64decode(file_b64)
     file_handle = None
     async with httpx.AsyncClient(timeout=300) as http:
         r = await http.put(
@@ -111,15 +136,20 @@ async def phrase_ref_upload(
     if not file_handle:
         return {'ok': False, 'error': 'geen file_handle van upload'}
 
-    args: dict = {
-        'method': 'POST',
-        'path': f'/api2/v2/projects/{project_uid}/references',
-        'file_handle': file_handle,
-        'body': {'note': note},
-    }
-    ur = await _phrase(phrase, 'tms_write_api', args)
+    # 3. Reference koppelen
+    ur = await _call(
+        phrase,
+        'tms_write_api',
+        {
+            'method': 'POST',
+            'path': f'/api2/v2/projects/{project_uid}/references',
+            'file_handle': file_handle,
+            'body': {'note': note},
+        },
+    )
     return {
         'ok': not (isinstance(ur, dict) and ur.get('error')),
+        'bytes': len(data),
         'response': str(ur)[:400],
     }
 
@@ -127,14 +157,21 @@ async def phrase_ref_upload(
 @workflows.workflow.define(
     name='phrase-reference-upload',
     workflow_display_name='Phrase reference upload',
-    workflow_description='Koppelt een base64-bestand als reference aan een Phrase-project.',
+    workflow_description='Koppelt een SharePoint-bestand als reference aan een Phrase-project.',
     on_behalf_of=True,
 )
-@uses_connectors(phrase_connector)
+@uses_connectors(phrase_connector, sharepoint_connector)
 class PhraseReferenceUploadWorkflow:
     @workflows.workflow.entrypoint
     async def run(
-        self, project_uid: str, filename: str, file_b64: str, note: str
+        self,
+        project_uid: str,
+        filename: str,
+        note: str,
+        sp_drive_id: str,
+        sp_item_id: str,
     ) -> str:
-        result = await phrase_ref_upload(project_uid, filename, file_b64, note)
+        result = await phrase_ref_upload(
+            project_uid, filename, note, sp_drive_id, sp_item_id
+        )
         return json.dumps(result, ensure_ascii=False)
