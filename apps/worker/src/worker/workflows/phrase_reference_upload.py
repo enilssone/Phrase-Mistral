@@ -1,3 +1,4 @@
+
 """Koppelt een rapportbestand uit SharePoint als reference aan een Phrase-project.
 
 Route: sharepoint_mcp connector (read_binary_file) voor de bestandsbytes,
@@ -88,10 +89,13 @@ async def phrase_ref_upload(
         {'drive_id': sp_drive_id, 'item_id': sp_item_id},
     )
     data = None
-    if isinstance(sf, dict):
-        b64 = sf.get('content')
-        if isinstance(b64, str) and b64:
-            data = base64.b64decode(b64)
+    raw: Any = sf
+    if isinstance(raw, dict):
+        raw = raw.get('content')
+    if isinstance(raw, list):
+        raw = "".join(p for p in raw if isinstance(p, str))
+    if isinstance(raw, str) and len(raw) > 100 and not raw.lstrip().startswith('{'):
+        data = base64.b64decode(raw)
     if data is None:
         link = _extract_url(sf)
         if not link:
