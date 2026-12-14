@@ -1,3 +1,4 @@
+
 """Koppelt een base64-gecodeerd bestand als reference aan een Phrase-project.
 
 Route: phrase_9311 connector (request_upload_url + tms_write_api) en httpx
@@ -13,6 +14,7 @@ from mistralai.workflows import Depends
 from mistralai.workflows.plugins.mistralai.connectors import (
     ToolCallClient,
     connector,
+    uses_connectors,
 )
 
 phrase_connector = connector('phrase_9311', run_as='auto')
@@ -125,8 +127,8 @@ async def phrase_ref_upload(
     name='phrase-reference-upload',
     workflow_display_name='Phrase reference upload',
     workflow_description='Koppelt een base64-bestand als reference aan een Phrase-project.',
-    uses_connectors=[phrase_connector],
 )
+@uses_connectors(phrase_connector)
 class PhraseReferenceUploadWorkflow:
     @workflows.workflow.entrypoint
     async def run(
