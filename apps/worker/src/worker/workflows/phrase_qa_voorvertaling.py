@@ -321,6 +321,10 @@ EN_GB_PAIRS: list[tuple[str, str]] = [
     ("defense", "defence"), ("offense", "offence"), ("pretense", "pretence"),
     ("fulfill", "fulfil"), ("fulfillment", "fulfilment"),
     ("gray", "grey"), ("aluminum", "aluminium"), ("jewelry", "jewellery"),
+    ("apologize", "apologise"), ("prioritize", "prioritise"),
+    ("criticize", "criticise"), ("skeptic", "sceptic"), ("skeptical", "sceptical"),
+    ("skeptics", "sceptics"), ("maneuver", "manoeuvre"), ("esthetics", "aesthetics"),
+    ("esthetic", "aesthetic"), ("furor", "furore"),
 ]
 
 UT_RE_THE_UT = re.compile(r"\bthe UT\b", re.IGNORECASE)
@@ -868,6 +872,37 @@ def _norm_for_tm(text: str) -> str:
     return t.strip().lower()
 
 
+# ---------------------------------------------------------------------------
+# Scherpe harde checks (Else, 16-12-2026): onvertaalde segmenten, tag-/
+# placeholder-integriteit en zichtbare HTML-codes in de doeltekst.
+# ---------------------------------------------------------------------------
+
+TAG_TOKEN_RE = re.compile(
+    r"</?[a-zA-Z][^<>]{0,60}>|\{[0-9]+/?[0-9]*\}|\{[0-9]+>|</?[0-9]+>"
+)
+HTML_ENTITY_VISIBLE_RE = re.compile(
+    r"&amp;(?:lt|gt|amp|nbsp|quot|apos|#\d+);", re.IGNORECASE
+)
+
+
+def _tag_tokens(text: str) -> list[str]:
+    """Genormaliseerde tag-/placeholder-tokens (multiset-vergelijkbaar)."""
+    toks: list[str] = []
+    for t in TAG_TOKEN_RE.findall(text or ""):
+        t = re.sub(r'\s+[a-zA-Z:]+="[^"]*"', "", t)
+        t = re.sub(r"\d+", "N", t)
+        toks.append(t)
+    return sorted(toks)
+
+
+def _plain_for_compare(text: str) -> str:
+    """Alleen letters/cijfers, tags/markup en witruimte eruit, voor de
+    bron-doel-vergelijking (detectie onvertaalde segmenten)."""
+    t = _unescape(text or "")
+    t = TAG_TOKEN_RE.sub(" ", t)
+    return re.sub(r"[^0-9A-Za-z\u00C0-\u024F]+", "", t).lower()
+
+
 async def _qa_tm_lookup(
     phrase: ToolCallClient,
     project_uid: str,
@@ -989,6 +1024,15 @@ async def qa_check_job(
         "term voor een begrip, laat de terminologie van de voorvertaling dan "
         "ongewijzigd en vermeld het uitsluitend als bevinding (reason)."
     )
+    base_llm_rules.append(
+        "scherpe algemene eisen (Else, 16-12-2026): er mag geen brontaal-tekst "
+        "onvertaald in de doeltekst achterblijven; het register is consistent "
+        "in de hele tekst (geen wisselende formele/informele formuleringen of "
+        "samentrekkingen zoals we'll vs. we will); dezelfde bronterm krijgt "
+        "altijd dezelfde vertaling; voeg geen onderwerpen of entiteiten toe "
+        "die niet in de bron staan; interpunctie, aanhalingstekens en "
+        "spelling volgen strikt de conventies van de doeltaal."
+    )
 
     for part in completed:
         part_uid = part.get("uid")
@@ -1041,11 +1085,53 @@ async def qa_check_job(
                         re.sub(r"<[^>]+>", " ", src_m.group(1))
                     ).strip()
 
+                src_lang = str(part.get("sourceLang") or "").lower()
+                tgt_lang_pfx = str(target_lang or "").lower()[:2]
+
                 def _fix_target(m2):
-                    original = _unescape(m2.group(1))
+                    raw_target = m2.group(1)
+                    original = _unescape(raw_target)
+                    hard_reasons: list[str] = []
+                    # Scherpe harde checks (Else, 16-12-2026): geen
+                    # onvertaalde segmenten, tags exact overgenomen, geen
+                    # zichtbare HTML-codes in de doeltekst.
+                    src_plain = _plain_for_compare(
+                        src_m.group(1) if src_m else ""
+                    )
+                    tgt_plain = _plain_for_compare(raw_target)
+                    if src_plain and not tgt_plain:
+                        hard_reasons.append(
+                            "onvertaald segment: doel is leeg terwijl de bron "
+                            "tekst bevat; controleer of de voorvertaling dit "
+                            "segment heeft overgeslagen"
+                        )
+                    elif (
+                        src_plain
+                        and tgt_plain == src_plain
+                        and tgt_lang_pfx
+                        and not src_lang.startswith(tgt_lang_pfx)
+                        and len(tgt_plain) >= 4
+                        and re.search(r"[A-Za-z]", tgt_plain)
+                    ):
+                        hard_reasons.append(
+                            "onvertaald segment: doel is (vrijwel) identiek "
+                            "aan de brontekst"
+                        )
+                    if HTML_ENTITY_VISIBLE_RE.search(raw_target):
+                        hard_reasons.append(
+                            "opmaak: zichtbare HTML-code/entiteit in de doeltekst"
+                        )
+                    if _tag_tokens(
+                        src_m.group(1) if src_m else ""
+                    ) != _tag_tokens(raw_target):
+                        hard_reasons.append(
+                            "tagfout: tags/placeholders in bron en doel "
+                            "wijken af; controleer handmatig"
+                        )
                     fixed, reasons = apply_fixes(
                         original, terms, target_lang, domain_regex
                     )
+                    reasons = hard_reasons + reasons
                     unit_rows.append({
                         "source": src_txt,
                         "original": original,
